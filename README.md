@@ -1,6 +1,6 @@
 # dap
 
-dap streams an audio input device on your Mac into a Discord voice channel through a bot account. The input can be a microphone, an audio interface, or a virtual device carrying another app's sound, and the bot sends it to the channel in stereo at 48 kHz.
+dap streams an audio input device on your Mac into a Discord voice channel through a bot account. Any input device works, including virtual devices that carry another app's sound. The bot sends it in stereo at 48 kHz.
 
 It began as a fork of [Discord Audio Pipe](https://github.com/QiCuiHub/discord-audio-pipe) by QiCuiHub and has since been largely rewritten as a command-line tool.
 
@@ -14,46 +14,48 @@ Install the `dap` command:
 uv tool install git+https://github.com/aaronr7734/dap
 ```
 
-You also need a Discord bot to do the streaming. Create one in the [Discord Developer Portal](https://discord.com/developers/applications), copy its token, and invite it to your server with permission to connect and speak in voice channels. The first time dap needs the token it offers to save it in `~/.config/dap/token`. You can also pass it with `-t` or set `DAP_TOKEN`.
+dap streams through a Discord bot. Create one in the [Discord Developer Portal](https://discord.com/developers/applications) and invite it to your server with permission to connect and speak in voice channels. The first time dap needs the bot's token, it offers to save it in `~/.config/dap/token`. You can also pass the token with `-t` or set it in `DAP_TOKEN`.
 
-## Use
+## Usage
 
 ```sh
 dap -D                     # list input devices
 dap -C                     # list the voice channels the bot can see
 dap -c 1 -d 1              # stream device 1 into channel 1
-dap -c lounge -d "chat m"  # names work too, and so does part of a name
+dap -c lounge -d "chat m"  # part of a name works too
 ```
 
-A channel can also be given as its Discord channel ID. `dap -C` caches the channel list in `~/.config/dap/channels.json`; run it again when the bot joins new servers.
+A channel can also be given as its Discord channel ID. `dap -C` saves the channel list in `~/.config/dap/channels.json`, so run it again when the bot joins a new server.
 
 While streaming, dap shows the input level. Press `m` to mute or unmute, and Ctrl-C to disconnect.
 
-### Joining with you
+### Leaving when you leave
 
-```sh
-dap -a -d "chat m"
-```
+dap follows the account that owns the bot in the Developer Portal. Once you're in the channel dap is streaming to, it disconnects when you leave that channel, so it doesn't keep playing to people after you've gone. If you weren't in the channel when dap joined, it waits for you to arrive before it starts watching.
 
-With `-a`, dap doesn't join a channel straight away. It waits for you (or whoever `-f` names) to join a voice channel the bot can see, joins the same channel, and leaves again when you do. It keeps doing this until you stop it with Ctrl-C.
-
-It only streams while you're in the call from this computer. dap checks whether the Discord app here has the microphone open, which it does throughout a call, even while you're muted. Join from your phone and dap stays out. Move the call from your phone to this computer without leaving the channel and dap joins; move it back to your phone and dap leaves after a few seconds. This check needs macOS 14 or later.
-
-### Leaving with you
-
-By default dap follows the account that owns the bot, found automatically from the Developer Portal. Once you're in the channel dap is streaming to, it disconnects when you leave that channel, so it can't keep playing to people after you've gone. If you weren't in the channel when dap joined, it waits for you to arrive before it starts watching.
-
-To follow someone else, pass their Discord user ID with `-f`. To turn it off, use `-f off`. The same setting can go in `~/.config/dap/config.toml`:
+To follow someone else, pass their Discord user ID with `-f`. To turn this off, use `-f off`. The setting can also go in `~/.config/dap/config.toml`:
 
 ```toml
 follow = "off"  # or "owner", or a user ID such as "123456789012345678"
 ```
 
+### Joining when you join
+
+```sh
+dap -a -d "chat m"
+```
+
+With `-a`, dap waits instead of joining a channel. When you (or whoever `-f` names) join a voice channel the bot can see, dap joins it too, and it leaves when you do. It keeps doing this until you press Ctrl-C.
+
+dap only joins while you're in the call from this computer. It tells by whether the Discord app here has its microphone open, which it does for a whole call, muted or not. If you join from your phone, dap stays out. If you move the call from your phone to this computer without leaving the channel, dap joins, and if you move it back, dap leaves after a few seconds.
+
+Any call in the Discord app here counts, including a direct message call or the microphone test in Discord's voice settings. If someone disconnects the bot, it stays out until you next change channel. `-a` needs macOS 14 or later.
+
 ## Development
 
 ```sh
 uv sync
-uv run dap -D
+uv run pytest
 uv run ruff check
 uv run ruff format
 ```

@@ -75,35 +75,90 @@ def find_device(spec: str) -> InputDevice | None:
     return find_by_name(spec, devices, lambda d: d.name)
 
 
+class AudioQueue:
+    """Audio waiting between the device's callback and Discord's reads.
+
+    Thread-safe: the callback pushes on PortAudio's thread and Discord reads
+    on its player thread.
+    """
+
+    def __init__(self, frame_bytes: int):
+        self.frame_bytes = frame_bytes
+        self.underruns = 0  # reads that had to be padded with silence
+        self._pending = bytearray()
+        self._ready = threading.Condition()
+        self._primed = False
+        self._discarding = False
+
+    def push(self, data: bytes) -> None:
+        with self._ready:
+            if self._discarding:
+                return
+            self._pending += data
+            limit = int(MAX_BUFFERED_SECONDS * SAMPLE_RATE) * self.frame_bytes
+            excess = len(self._pending) - limit
+            if excess > 0:
+                excess += -excess % self.frame_bytes  # drop whole frames only
+                del self._pending[:excess]
+            self._ready.notify()
+
+    def take(self, size: int) -> bytes:
+        """Return `size` bytes of queued audio. Returns silence while the
+        cushion fills, and pads with silence if the device falls behind."""
+        cushion = int(CUSHION_SECONDS * SAMPLE_RATE) * self.frame_bytes
+        with self._ready:
+            if not self._primed:
+                if len(self._pending) < size + cushion:
+                    return bytes(size)
+                # Start from exactly the cushion; reads only check every
+                # 20 ms, so the queue may have overshot it by then.
+                del self._pending[: len(self._pending) - size - cushion]
+                self._primed = True
+            self._ready.wait_for(lambda: len(self._pending) >= size, timeout=0.02)
+            data = bytes(self._pending[:size])
+            del self._pending[:size]
+            if len(data) < size:
+                self.underruns += 1
+                self._primed = False
+        return data + bytes(size - len(data))
+
+    def set_discarding(self, discarding: bool) -> None:
+        """While discarding, pushed audio is dropped. Either way the queue
+        empties and refills its cushion, so nothing captured while discarding
+        is sent later and the delay doesn't grow."""
+        with self._ready:
+            self._discarding = discarding
+            self._pending.clear()
+            self._primed = False
+
+    def queued_frames(self) -> int:
+        with self._ready:
+            return len(self._pending) // self.frame_bytes
+
+
 class PCMStream(discord.AudioSource):
     """Streams an input device to Discord as 48 kHz stereo 16-bit PCM.
 
-    The device delivers audio through a callback into a small queue, and
-    Discord's 20 ms reads take from that queue. A blocking read of 20 ms at a
-    time would overflow on devices that report very low latency, because
-    PortAudio sizes its buffer from that latency; the overflows are heard as
-    crackle.
+    The device delivers audio through a callback into an AudioQueue, and
+    Discord's 20 ms reads take from it. A blocking read of 20 ms at a time
+    would overflow on devices that report very low latency, because PortAudio
+    sizes its buffer from that latency; the overflows are heard as crackle.
     """
 
     def __init__(self, device: InputDevice):
         super().__init__()
         self.muted = False
         self.level = 0.0  # RMS of the latest read, 0 to 1; shown by the caller
-        self.underruns = 0  # reads that had to be padded with silence
 
         self._channels = min(device.channels, 2)
-        self._frame_bytes = self._channels * SAMPLE_BYTES
-        self._pending = bytearray()
-        self._pending_ready = threading.Condition()
-        self._primed = False
-
+        self.queue = AudioQueue(self._channels * SAMPLE_BYTES)
         self._stream = sd.RawInputStream(
             device=device.index,
             samplerate=SAMPLE_RATE,
             channels=self._channels,
             dtype="int16",
             latency="low",
-            callback=self._on_audio,
+            callback=lambda indata, *_: self.queue.push(bytes(indata)),
         )
         self._stream.start()
 
@@ -111,25 +166,13 @@ class PCMStream(discord.AudioSource):
         if self.muted:
             self.level = 0.0
             return bytes(FRAMES_PER_READ * 2 * SAMPLE_BYTES)
-
-        samples = array("h")
-        samples.frombytes(self._take(FRAMES_PER_READ * self._frame_bytes))
-        self.level = math.sqrt(math.sumprod(samples, samples) / len(samples)) / 32767
-
-        if self._channels == 1:  # Discord expects stereo
-            stereo = array("h", bytes(len(samples) * 2 * SAMPLE_BYTES))
-            stereo[0::2] = samples
-            stereo[1::2] = samples
-            samples = stereo
-        return samples.tobytes()
+        data = self.queue.take(FRAMES_PER_READ * self.queue.frame_bytes)
+        pcm, self.level = to_discord_pcm(data, self._channels)
+        return pcm
 
     def toggle_mute(self) -> bool:
-        with self._pending_ready:
-            self.muted = not self.muted
-            # Nothing captured while muted may reach Discord, and the queue
-            # starts again from the cushion so the delay doesn't grow.
-            self._pending.clear()
-            self._primed = False
+        self.muted = not self.muted
+        self.queue.set_discarding(self.muted)
         return self.muted
 
     def cleanup(self) -> None:
@@ -139,38 +182,19 @@ class PCMStream(discord.AudioSource):
         if not self._stream.closed:
             self._stream.close()
 
-    def _on_audio(self, indata, frames, time_info, status) -> None:
-        """PortAudio callback: queue the new audio for Discord."""
-        with self._pending_ready:
-            if self.muted:
-                return
-            self._pending += bytes(indata)
-            limit = int(MAX_BUFFERED_SECONDS * SAMPLE_RATE) * self._frame_bytes
-            excess = len(self._pending) - limit
-            if excess > 0:
-                excess += -excess % self._frame_bytes  # drop whole frames only
-                del self._pending[:excess]
-            self._pending_ready.notify()
 
-    def _take(self, size: int) -> bytes:
-        """Return `size` bytes of queued audio. Returns silence while the
-        cushion fills, and pads with silence if the device falls behind."""
-        cushion = int(CUSHION_SECONDS * SAMPLE_RATE) * self._frame_bytes
-        with self._pending_ready:
-            if not self._primed:
-                if len(self._pending) < size + cushion:
-                    return bytes(size)
-                # Start from exactly the cushion; reads only check every
-                # 20 ms, so the queue may have overshot it by then.
-                del self._pending[: len(self._pending) - size - cushion]
-                self._primed = True
-            self._pending_ready.wait_for(lambda: len(self._pending) >= size, timeout=0.02)
-            data = bytes(self._pending[:size])
-            del self._pending[:size]
-            if len(data) < size:
-                self.underruns += 1
-                self._primed = False
-        return data + bytes(size - len(data))
+def to_discord_pcm(data: bytes, channels: int) -> tuple[bytes, float]:
+    """Convert mono or stereo int16 PCM to the stereo Discord expects.
+    Also returns the audio's RMS level, from 0 to 1."""
+    samples = array("h")
+    samples.frombytes(data)
+    level = math.sqrt(math.sumprod(samples, samples) / len(samples)) / 32767
+    if channels == 1:
+        stereo = array("h", bytes(len(samples) * 2 * SAMPLE_BYTES))
+        stereo[0::2] = samples
+        stereo[1::2] = samples
+        samples = stereo
+    return samples.tobytes(), level
 
 
 def format_level(level: float, muted: bool = False) -> str:

@@ -30,6 +30,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Discord bot token (or set DAP_TOKEN, or save it in ~/.config/dap/token)",
     )
     parser.add_argument(
+        "-f",
+        "--follow",
+        metavar="WHO",
+        help="Leave when this user leaves the channel: 'owner' (the bot's owner, the"
+        " default), a Discord user ID, or 'off'. Can also be set in"
+        " ~/.config/dap/config.toml",
+    )
+    parser.add_argument(
         "-v", "--verbose", action="store_true", help="Enable verbose logging to discord.log"
     )
 
@@ -82,6 +90,18 @@ def print_devices() -> None:
     print(f'      (Partial names work too, e.g., -d "{voice.partial_name_example(first.name)}")')
 
 
+def parse_follow(value: str | int) -> str | int | None:
+    """Turn a follow setting into FOLLOW_OWNER, a user ID, or None for off."""
+    text = str(value).strip().lower()
+    if text == "off":
+        return None
+    if text == voice.FOLLOW_OWNER:
+        return voice.FOLLOW_OWNER
+    if text.isdigit():
+        return int(text)
+    raise ValueError(f"follow must be 'owner', 'off' or a Discord user ID, not {value!r}")
+
+
 def ask_for_token() -> str | None:
     print("No Discord bot token found.")
     print("\nWant to paste your token now? We'll securely store it at ~/.config/dap/token")
@@ -131,6 +151,12 @@ async def run_async(args: argparse.Namespace) -> int:
                 print("Run with -C to see available channels")
             return 1
 
+    try:
+        follow = parse_follow(args.follow or config.load_settings().get("follow", "owner"))
+    except ValueError as error:
+        print(f"Error: {error}")
+        return 1
+
     token = config.load_token(args.token) or ask_for_token()
     if token is None:
         return 1
@@ -147,7 +173,7 @@ async def run_async(args: argparse.Namespace) -> int:
 
         print("Connecting...")
         print("(This may take a few seconds)\n")
-        streamer = asyncio.create_task(voice.stream_to_channel(client, channel[0], device))
+        streamer = asyncio.create_task(voice.stream_to_channel(client, channel[0], device, follow))
         try:
             await client.start(token)
         finally:

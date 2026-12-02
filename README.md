@@ -29,6 +29,16 @@ A channel can also be given as its Discord channel ID. `dap -C` caches the chann
 
 While streaming, dap shows the input level. Press `m` to mute or unmute, and Ctrl-C to disconnect.
 
+### Leaving with you
+
+By default dap follows the account that owns the bot, found automatically from the Developer Portal. Once you're in the channel dap is streaming to, it disconnects when you leave that channel, so it can't keep playing to people after you've gone. If you weren't in the channel when dap joined, it waits for you to arrive before it starts watching.
+
+To follow someone else, pass their Discord user ID with `-f`. To turn it off, use `-f off`. The same setting can go in `~/.config/dap/config.toml`:
+
+```toml
+follow = "off"  # or "owner", or a user ID such as "123456789012345678"
+```
+
 ## Development
 
 ```sh

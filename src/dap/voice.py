@@ -28,6 +28,9 @@ OPUS_LOCATIONS = [
 
 LEVEL_INTERVAL = 0.2  # seconds between level meter updates
 
+# `--follow owner`: the account that owns the bot in the Developer Portal.
+FOLLOW_OWNER = "owner"
+
 log = logging.getLogger(__name__)
 
 
@@ -108,12 +111,18 @@ async def list_channels(client: discord.Client, token: str) -> None:
         print(f'      (Partial names work too, e.g., -c "{partial_name_example(first["name"])}")')
 
 
-async def stream_to_channel(client: discord.Client, channel_id: int, device: InputDevice) -> int:
+async def stream_to_channel(
+    client: discord.Client, channel_id: int, device: InputDevice, follow: str | int | None
+) -> int:
     """Join the voice channel and stream the device until the session ends.
+
+    `follow` is FOLLOW_OWNER, a Discord user ID, or None. When set, dap
+    leaves once that user has been in the channel and leaves it.
 
     Returns an exit status. Closes the client when done, which ends
     `client.start()`; errors not handled here propagate to the caller.
     """
+    watcher = None
     try:
         await client.wait_until_ready()
 
@@ -139,6 +148,10 @@ async def stream_to_channel(client: discord.Client, channel_id: int, device: Inp
             if existing.guild.id == channel.guild.id:
                 await existing.disconnect(force=True)
                 await asyncio.sleep(0.5)
+
+        followed = await _resolve_user(client, follow)
+        if follow is not None and followed is None:
+            return 1
 
         try:
             voice = await channel.connect(timeout=30.0, reconnect=True)
@@ -168,6 +181,8 @@ async def stream_to_channel(client: discord.Client, channel_id: int, device: Inp
 
         print(f"✓ Connected to channel: {channel.name}")
         print(f"✓ Using device: {device.name}")
+        if followed is not None:
+            watcher = asyncio.create_task(_leave_with(client, voice, followed))
         print("\nTransmitting audio - Press 'm' to mute/unmute\n")
 
         show_level = sys.stdout.isatty()
@@ -180,7 +195,51 @@ async def stream_to_channel(client: discord.Client, channel_id: int, device: Inp
         print()
         return 0
     finally:
+        if watcher is not None:
+            watcher.cancel()
         await client.close()
+
+
+async def _resolve_user(client: discord.Client, follow: str | int | None) -> discord.User | None:
+    """The user named by `follow`, or None (after printing why, if it was set)."""
+    if follow is None:
+        return None
+    if follow == FOLLOW_OWNER:
+        app = await client.application_info()
+        return app.team.owner if app.team else app.owner
+    try:
+        return await client.fetch_user(int(follow))
+    except discord.NotFound:
+        print(f"Error: No Discord user with ID {follow} to follow")
+        return None
+
+
+async def _leave_with(client: discord.Client, voice: discord.VoiceClient, user: discord.User):
+    """Disconnect once `user` has been in the bot's channel and leaves it."""
+
+    def in_bot_channel(state: discord.VoiceState) -> bool:
+        return (
+            state.channel is not None
+            and voice.channel is not None
+            and (state.channel.id == voice.channel.id)
+        )
+
+    present = user.id in voice.channel.voice_states
+    if present:
+        print(f"✓ Leaving when {user.name} leaves the channel")
+    else:
+        print(f"✓ Leaving once {user.name} has joined the channel and left it")
+
+    while True:
+        _, before, after = await client.wait_for(
+            "voice_state_update", check=lambda member, *_: member.id == user.id
+        )
+        if in_bot_channel(after):
+            present = True
+        elif present and in_bot_channel(before):
+            print(f"\n{user.name} left {before.channel.name}, leaving too.")
+            await voice.disconnect()
+            return
 
 
 class _MuteKey:

@@ -2,11 +2,13 @@
 
 import json
 import os
+import tomllib
 from pathlib import Path
 
 CONFIG_DIR = Path.home() / ".config" / "dap"
 TOKEN_FILE = CONFIG_DIR / "token"
 CHANNELS_FILE = CONFIG_DIR / "channels.json"
+SETTINGS_FILE = CONFIG_DIR / "config.toml"
 
 # Discord Audio Pipe, which dap grew out of, read its token from here.
 LEGACY_TOKEN_FILE = Path("token.txt")
@@ -44,3 +46,13 @@ def load_channels() -> dict[str, dict] | None:
 def save_channels(channels: dict[str, dict]) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     CHANNELS_FILE.write_text(json.dumps(channels, indent=2))
+
+
+def load_settings() -> dict:
+    """Return the settings from config.toml, or an empty dict if there is none."""
+    if not SETTINGS_FILE.exists():
+        return {}
+    try:
+        return tomllib.loads(SETTINGS_FILE.read_text())
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(f"{SETTINGS_FILE}: {error}") from error

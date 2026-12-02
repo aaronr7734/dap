@@ -5,3 +5,5 @@ dist/
 .DS_Store
 discord.log
 .claude/
+# Discord Audio Pipe kept the bot token here
+token.txt

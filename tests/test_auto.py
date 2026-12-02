@@ -25,20 +25,27 @@ def auto(monkeypatch):
     async def resolve(client, follow):
         return user()
 
-    async def session(client, joined, device, followed, leave_when_call_ends=False):
+    async def session(client, joined, device, followed, auto=False):
         events.append(f"joined {joined.name}")
+        if session.outcome is not None:  # a kick or crash, set by the test
+            outcome, session.outcome = session.outcome, None
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
         left = asyncio.ensure_future(voice._next_channel_change(client, followed.id))
         ended = asyncio.ensure_future(voice._call_here(False, voice.CALL_ENDED_SECONDS))
-        _, pending = await asyncio.wait({left, ended}, return_when=asyncio.FIRST_COMPLETED)
+        done, pending = await asyncio.wait({left, ended}, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:
             task.cancel()
         events.append(f"left {joined.name}")
-        return 0
+        return voice.SessionEnd.USER_LEFT if left in done else voice.SessionEnd.CALL_MOVED
+
+    session.outcome = None
 
     monkeypatch.setattr(voice, "_prepare", prepare)
     monkeypatch.setattr(voice, "_resolve_user", resolve)
     monkeypatch.setattr(voice, "_stream_session", session)
-    return in_call, events
+    return in_call, events, session
 
 
 def run(scenario):
@@ -55,7 +62,7 @@ def run(scenario):
 
 
 def test_joins_when_already_in_a_call_here_at_start(auto):
-    in_call, events = auto
+    in_call, events, _ = auto
 
     async def scenario(client, lounge, kitchen):
         lounge.voice_states[user().id] = object()
@@ -68,7 +75,7 @@ def test_joins_when_already_in_a_call_here_at_start(auto):
 
 
 def test_ignores_a_join_from_another_device(auto):
-    _, events = auto
+    _, events, _ = auto
 
     async def scenario(client, lounge, kitchen):
         client.move(None, lounge)
@@ -79,7 +86,7 @@ def test_ignores_a_join_from_another_device(auto):
 
 
 def test_follows_a_call_moved_here_and_back_without_changing_channel(auto):
-    in_call, events = auto
+    in_call, events, _ = auto
 
     async def scenario(client, lounge, kitchen):
         client.move(None, lounge)  # joined from the phone
@@ -94,7 +101,7 @@ def test_follows_a_call_moved_here_and_back_without_changing_channel(auto):
 
 
 def test_ignores_a_brief_blip(auto):
-    in_call, events = auto
+    in_call, events, _ = auto
 
     async def scenario(client, lounge, kitchen):
         client.move(None, lounge)
@@ -109,7 +116,7 @@ def test_ignores_a_brief_blip(auto):
 
 
 def test_follows_a_move_to_another_channel(auto):
-    in_call, events = auto
+    in_call, events, _ = auto
 
     async def scenario(client, lounge, kitchen):
         in_call["here"] = True
@@ -120,3 +127,19 @@ def test_follows_a_move_to_another_channel(auto):
 
     run(scenario)
     assert events == ["joined Lounge", "left Lounge", "joined Kitchen"]
+
+
+@pytest.mark.parametrize("outcome", [voice.SessionEnd.STOPPED, RuntimeError("device gone")])
+def test_does_not_rejoin_after_a_kick_or_failure_until_the_user_moves(auto, outcome):
+    in_call, events, session = auto
+    session.outcome = outcome
+
+    async def scenario(client, lounge, kitchen):
+        in_call["here"] = True
+        client.move(None, lounge)
+        await asyncio.sleep(0.4)  # long enough to rejoin if it were going to
+        client.move(lounge, kitchen)
+        await asyncio.sleep(0.2)
+
+    run(scenario)
+    assert events == ["joined Lounge", "joined Kitchen"]

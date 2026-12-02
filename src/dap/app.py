@@ -168,11 +168,13 @@ async def run_async(args: argparse.Namespace) -> int:
                 print("Run with -C to see available channels")
             return 1
 
-    try:
-        follow = parse_follow(args.follow or config.load_settings().get("follow", "owner"))
-    except ValueError as error:
-        print(f"Error: {error}")
-        return 1
+    follow = None
+    if not args.channels:
+        try:
+            follow = parse_follow(args.follow or config.load_settings().get("follow", "owner"))
+        except ValueError as error:
+            print(f"Error: {error}")
+            return 1
     if args.auto and follow is None:
         print("Error: -a needs someone to follow, so it can't be used with -f off")
         return 1
@@ -204,7 +206,12 @@ async def run_async(args: argparse.Namespace) -> int:
 
     try:
         if args.channels:
-            await voice.list_channels(client, token)
+            try:
+                await voice.list_channels(client, token)
+            except Exception:
+                if interrupted:  # Ctrl-C closes the connection under it
+                    return 130
+                raise
             return 0
 
         print("Connecting...")

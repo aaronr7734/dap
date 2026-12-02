@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import ctypes.util
+import enum
 import logging
 import os
 import select
@@ -149,7 +150,8 @@ async def stream_to_channel(
         if follow is not None and followed is None:
             return 1
 
-        return await _stream_session(client, channel, device, followed)
+        end = await _stream_session(client, channel, device, followed)
+        return 1 if end is SessionEnd.FAILED else 0
     finally:
         await client.close()
 
@@ -194,11 +196,22 @@ async def auto_stream(client: discord.Client, device: InputDevice, follow: str |
 
             noted_elsewhere = None
             print(f"\n{user.name} is in {channel.name} from this computer")
-            status = await _stream_session(client, channel, device, user, leave_when_call_ends=True)
+            try:
+                end = await _stream_session(client, channel, device, user, auto=True)
+            except Exception as error:
+                log.debug("Streaming failed", exc_info=True)
+                print(f"\nError: {error}")
+                end = SessionEnd.FAILED
+            if end is SessionEnd.STOPPED:
+                print(f"\ndap was disconnected from {channel.name}.")
+            if end in (SessionEnd.FAILED, SessionEnd.STOPPED):
+                # Don't go straight back in, which would make dap impossible
+                # to kick and could loop on a persistent error; wait until
+                # they change channel.
+                print(f"It will rejoin when {user.name} next joins a channel.")
+                if _voice_channel_of(client, user.id) is not None:
+                    await _next_channel_change(client, user.id)
             print(f"\n{waiting}")
-            if status != 0 and _voice_channel_of(client, user.id) == channel:
-                # Joining failed; don't retry until they move.
-                await _next_channel_change(client, user.id)
     finally:
         await client.close()
 
@@ -223,7 +236,9 @@ async def _call_here(
         while True:
             if deadline is not None and time.monotonic() >= deadline:
                 return None
-            if presence.discord_in_call() == expected:
+            # Core Audio calls go to coreaudiod and can block; keep them off
+            # the event loop.
+            if await asyncio.to_thread(presence.discord_in_call) == expected:
                 since = since or time.monotonic()
                 if time.monotonic() - since >= hold:
                     return True
@@ -253,17 +268,27 @@ async def _prepare(client: discord.Client) -> bool:
     return True
 
 
+class SessionEnd(enum.Enum):
+    """Why a streaming session ended."""
+
+    FAILED = enum.auto()  # couldn't join
+    USER_LEFT = enum.auto()  # the followed user left the channel
+    CALL_MOVED = enum.auto()  # the call here ended; it moved to another device
+    STOPPED = enum.auto()  # anything else: kicked, disconnected, dap closing
+
+
 async def _stream_session(
     client: discord.Client,
     channel: discord.VoiceChannel | discord.StageChannel,
     device: InputDevice,
     followed: discord.User | None,
-    leave_when_call_ends: bool = False,
-) -> int:
-    """Join `channel` and stream until the session ends. Returns an exit status.
+    auto: bool = False,
+) -> SessionEnd:
+    """Join `channel` and stream until the session ends.
 
-    With `leave_when_call_ends`, also leave once the Discord app on this
-    computer has been out of a call for a while (the call moved elsewhere).
+    In auto mode the followed user must still be in the channel once dap has
+    joined (they may have moved while it connected), and dap also leaves once
+    the Discord app on this computer has been out of a call for a while.
     """
     for existing in client.voice_clients:
         if existing.guild.id == channel.guild.id:
@@ -279,35 +304,40 @@ async def _stream_session(
         print("  - Voice region is unavailable")
         print("  - Network connectivity issues")
         log.debug("Timeout connecting to voice channel", exc_info=True)
-        return 1
+        return SessionEnd.FAILED
 
-    # Open the device only once there is somewhere to send it; the player
-    # closes it again when it stops.
-    stream = PCMStream(device)
-    loop = asyncio.get_running_loop()
-    finished = asyncio.Event()
-
-    def player_stopped(error: Exception | None) -> None:
-        if error:
-            log.error("Audio player stopped", exc_info=error)
-        loop.call_soon_threadsafe(finished.set)
-
-    # The player stops only when the session really ends; while discord.py
-    # reconnects after a voice server drop it just waits.
-    if log.isEnabledFor(logging.DEBUG):
-        _count_packets(voice)  # before play(): the player looks up the send method once
-    voice.play(stream, after=player_stopped)
-
-    print(f"✓ Connected to channel: {channel.name}")
-    print(f"✓ Using device: {device.name}")
-    watchers = []
-    if followed is not None:
-        watchers.append(asyncio.create_task(_leave_with(client, voice, followed)))
-    if leave_when_call_ends:
-        watchers.append(asyncio.create_task(_leave_when_call_ends(voice)))
-    print("\nTransmitting audio - Press 'm' to mute/unmute\n")
-
+    watchers = {}
     try:
+        if auto and followed is not None and followed.id not in voice.channel.voice_states:
+            print(f"\n{followed.name} left {channel.name} while dap was joining, leaving.")
+            return SessionEnd.USER_LEFT
+
+        # Open the device only once there is somewhere to send it; the
+        # player closes it again when it stops.
+        stream = PCMStream(device)
+        loop = asyncio.get_running_loop()
+        finished = asyncio.Event()
+
+        def player_stopped(error: Exception | None) -> None:
+            if error:
+                log.error("Audio player stopped", exc_info=error)
+            loop.call_soon_threadsafe(finished.set)
+
+        # The player stops only when the session really ends; while
+        # discord.py reconnects after a voice server drop it just waits.
+        if log.isEnabledFor(logging.DEBUG):
+            _count_packets(voice)  # before play(): the player looks up the send method once
+        voice.play(stream, after=player_stopped)
+
+        print(f"✓ Connected to channel: {channel.name}")
+        print(f"✓ Using device: {device.name}")
+        if followed is not None:
+            task = asyncio.create_task(_leave_with(client, voice, followed))
+            watchers[task] = SessionEnd.USER_LEFT
+        if auto:
+            watchers[asyncio.create_task(_leave_when_call_ends(voice))] = SessionEnd.CALL_MOVED
+        print("\nTransmitting audio - Press 'm' to mute/unmute\n")
+
         show_level = sys.stdout.isatty()
         with _MuteKey(stream):
             while not finished.is_set():
@@ -316,7 +346,10 @@ async def _stream_session(
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(finished.wait(), LEVEL_INTERVAL)
         print()
-        return 0
+        return next(
+            (end for task, end in watchers.items() if task.done() and not task.cancelled()),
+            SessionEnd.STOPPED,
+        )
     finally:
         for watcher in watchers:
             watcher.cancel()
@@ -396,7 +429,10 @@ async def _resolve_user(client: discord.Client, follow: str | int | None) -> dis
         return None
     if follow == FOLLOW_OWNER:
         app = await client.application_info()
-        return app.team.owner if app.team else app.owner
+        owner = app.team.owner if app.team else app.owner
+        if owner is None:
+            print("Error: Couldn't find the bot's owner to follow; pass a user ID with -f")
+        return owner
     try:
         return await client.fetch_user(int(follow))
     except discord.NotFound:

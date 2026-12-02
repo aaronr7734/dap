@@ -152,6 +152,7 @@ class PCMStream(discord.AudioSource):
 
         self._channels = min(device.channels, 2)
         self.queue = AudioQueue(self._channels * SAMPLE_BYTES)
+        self._stream = None  # set first: discord.py calls cleanup() from __del__
         self._stream = sd.RawInputStream(
             device=device.index,
             samplerate=SAMPLE_RATE,
@@ -179,7 +180,7 @@ class PCMStream(discord.AudioSource):
         # discord.py calls this when the player stops and again when the
         # source is garbage collected; closing a closed stream makes
         # PortAudio report an error.
-        if not self._stream.closed:
+        if self._stream is not None and not self._stream.closed:
             self._stream.close()
 
 

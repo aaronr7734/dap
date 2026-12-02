@@ -521,4 +521,7 @@ class _MuteKey:
             ready, _, _ = select.select([fd], [], [], 0.2)
             if ready and os.read(fd, 1) == b"m":
                 status = "MUTED" if self._stream.toggle_mute() else "UNMUTED"
-                print(f"\n{status}", flush=True)
+                # One write: the level meter is printed from the event loop,
+                # and if it landed between the word and its line break, its
+                # carriage return would overwrite the word.
+                print(f"\n{status}\n", end="", flush=True)

@@ -3,7 +3,9 @@
 import argparse
 import asyncio
 import logging
+import signal
 import sys
+import termios
 
 import discord
 
@@ -185,6 +187,11 @@ def run() -> None:
     """Entry point for the dap command."""
     args = build_parser().parse_args()
     setup_logging(args.verbose)
+
+    # Streaming puts the terminal in cbreak mode for the mute key. Whatever
+    # way dap exits, put the terminal back as it was.
+    saved_terminal = termios.tcgetattr(sys.stdin) if sys.stdin.isatty() else None
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
         sys.exit(asyncio.run(run_async(args)))
     except KeyboardInterrupt:
@@ -192,3 +199,6 @@ def run() -> None:
     except audio.DeviceNotFoundError as error:
         print(error)
         sys.exit(1)
+    finally:
+        if saved_terminal is not None:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved_terminal)

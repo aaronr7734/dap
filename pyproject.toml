@@ -9,6 +9,10 @@ authors = [{ name = "Aaron Ramirez" }]
 requires-python = ">=3.12"
 dependencies = [
     "discord.py[voice]>=2.7.1",
+    # davey 0.2 moved key derivation into a step discord.py 2.7.1 never calls,
+    # so voice is sent with stale or missing E2EE keys and listeners hear
+    # nothing. Remove once discord.py supports it (Rapptz/discord.py#10548).
+    "davey>=0.1.0,<0.2.0",
     "sounddevice>=0.5.6",
 ]
 

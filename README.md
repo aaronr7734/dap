@@ -29,6 +29,16 @@ A channel can also be given as its Discord channel ID. `dap -C` caches the chann
 
 While streaming, dap shows the input level. Press `m` to mute or unmute, and Ctrl-C to disconnect.
 
+### Joining with you
+
+```sh
+dap -a -d "chat m"
+```
+
+With `-a`, dap doesn't join a channel straight away. It waits for you (or whoever `-f` names) to join a voice channel the bot can see, joins the same channel, and leaves again when you do. It keeps doing this until you stop it with Ctrl-C.
+
+It only joins when you joined from this computer. dap tells the two apart by checking whether the Discord app on this computer is using audio at that moment, which it does in a call even while you're muted. When you join from your phone, the Discord app here stays idle and dap stays out. This check needs macOS 14 or later.
+
 ### Leaving with you
 
 By default dap follows the account that owns the bot, found automatically from the Developer Portal. Once you're in the channel dap is streaming to, it disconnects when you leave that channel, so it can't keep playing to people after you've gone. If you weren't in the channel when dap joined, it waits for you to arrive before it starts watching.

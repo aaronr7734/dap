@@ -14,7 +14,7 @@ import tty
 
 import discord
 
-from . import config
+from . import config, presence
 from .audio import InputDevice, PCMStream, format_level
 from .names import find_by_name
 
@@ -31,6 +31,10 @@ LEVEL_INTERVAL = 0.2  # seconds between level meter updates
 
 # `--follow owner`: the account that owns the bot in the Developer Portal.
 FOLLOW_OWNER = "owner"
+
+# How long after the followed user joins a channel `--auto` waits for the
+# Discord app on this computer to start using audio.
+JOIN_CHECK_SECONDS = 5
 
 log = logging.getLogger(__name__)
 
@@ -123,18 +127,9 @@ async def stream_to_channel(
     Returns an exit status. Closes the client when done, which ends
     `client.start()`; errors not handled here propagate to the caller.
     """
-    watcher = None
     try:
-        await client.wait_until_ready()
-
-        if not load_opus():
-            print("Error: Failed to load Opus library")
-            print("Voice functionality requires libopus to be installed")
-            print("On macOS: brew install opus")
+        if not await _prepare(client):
             return 1
-
-        # Give the gateway a moment to fully sync
-        await asyncio.sleep(1)
 
         channel = client.get_channel(channel_id)
         if channel is None:
@@ -145,49 +140,115 @@ async def stream_to_channel(
             print(f"Error: '{channel}' is not a voice channel")
             return 1
 
-        for existing in client.voice_clients:
-            if existing.guild.id == channel.guild.id:
-                await existing.disconnect(force=True)
-                await asyncio.sleep(0.5)
-
         followed = await _resolve_user(client, follow)
         if follow is not None and followed is None:
             return 1
 
-        try:
-            voice = await channel.connect(timeout=30.0, reconnect=True)
-        except TimeoutError:
-            print("Error: Timed out connecting to voice channel.")
-            print("Possible causes:")
-            print("  - Bot lacks permission to join the voice channel")
-            print("  - Voice region is unavailable")
-            print("  - Network connectivity issues")
-            log.debug("Timeout connecting to voice channel", exc_info=True)
+        return await _stream_session(client, channel, device, followed)
+    finally:
+        await client.close()
+
+
+async def auto_stream(client: discord.Client, device: InputDevice, follow: str | int) -> int:
+    """Wait for the followed user to join a voice channel from this computer,
+    stream into that channel until they leave it, and repeat.
+
+    A join counts as being from this computer when the Discord app here is
+    using audio at the time (see `presence`); joins from a phone are ignored.
+    Closes the client when done.
+    """
+    try:
+        if not await _prepare(client):
+            return 1
+        user = await _resolve_user(client, follow)
+        if user is None:
             return 1
 
-        # Open the device only once there is somewhere to send it; the player
-        # closes it again when it stops.
-        stream = PCMStream(device)
-        loop = asyncio.get_running_loop()
-        finished = asyncio.Event()
+        waiting = f"✓ Waiting for {user.name} to join a voice channel from this computer"
+        print(waiting)
+        while True:
+            channel = _voice_channel_of(client, user.id)
+            if channel is None:
+                await _next_channel_change(client, user.id)
+                continue
 
-        def player_stopped(error: Exception | None) -> None:
-            if error:
-                log.error("Audio player stopped", exc_info=error)
-            loop.call_soon_threadsafe(finished.set)
+            if await _discord_in_call_here():
+                print(f"\n{user.name} joined {channel.name} from this computer")
+                await _stream_session(client, channel, device, user)
+                print(f"\n{waiting}")
+                # They left that channel; if they moved to another one, the
+                # loop joins them there. If the session failed instead, wait
+                # for their next move rather than retrying straight away.
+                if _voice_channel_of(client, user.id) == channel:
+                    await _next_channel_change(client, user.id)
+            else:
+                print(f"\n{user.name} joined {channel.name} from another device; not joining")
+                await _next_channel_change(client, user.id)
+    finally:
+        await client.close()
 
-        # The player stops only when the session really ends; while
-        # discord.py reconnects after a voice server drop it just waits.
-        if log.isEnabledFor(logging.DEBUG):
-            _count_packets(voice)  # before play(): the player looks up the send method once
-        voice.play(stream, after=player_stopped)
 
-        print(f"✓ Connected to channel: {channel.name}")
-        print(f"✓ Using device: {device.name}")
-        if followed is not None:
-            watcher = asyncio.create_task(_leave_with(client, voice, followed))
-        print("\nTransmitting audio - Press 'm' to mute/unmute\n")
+async def _prepare(client: discord.Client) -> bool:
+    """Wait for the gateway and load Opus. False (after saying why) on failure."""
+    await client.wait_until_ready()
+    if not load_opus():
+        print("Error: Failed to load Opus library")
+        print("Voice functionality requires libopus to be installed")
+        print("On macOS: brew install opus")
+        return False
+    # Give the gateway a moment to fully sync
+    await asyncio.sleep(1)
+    return True
 
+
+async def _stream_session(
+    client: discord.Client,
+    channel: discord.VoiceChannel | discord.StageChannel,
+    device: InputDevice,
+    followed: discord.User | None,
+) -> int:
+    """Join `channel` and stream until the session ends. Returns an exit status."""
+    for existing in client.voice_clients:
+        if existing.guild.id == channel.guild.id:
+            await existing.disconnect(force=True)
+            await asyncio.sleep(0.5)
+
+    try:
+        voice = await channel.connect(timeout=30.0, reconnect=True)
+    except TimeoutError:
+        print("Error: Timed out connecting to voice channel.")
+        print("Possible causes:")
+        print("  - Bot lacks permission to join the voice channel")
+        print("  - Voice region is unavailable")
+        print("  - Network connectivity issues")
+        log.debug("Timeout connecting to voice channel", exc_info=True)
+        return 1
+
+    # Open the device only once there is somewhere to send it; the player
+    # closes it again when it stops.
+    stream = PCMStream(device)
+    loop = asyncio.get_running_loop()
+    finished = asyncio.Event()
+
+    def player_stopped(error: Exception | None) -> None:
+        if error:
+            log.error("Audio player stopped", exc_info=error)
+        loop.call_soon_threadsafe(finished.set)
+
+    # The player stops only when the session really ends; while discord.py
+    # reconnects after a voice server drop it just waits.
+    if log.isEnabledFor(logging.DEBUG):
+        _count_packets(voice)  # before play(): the player looks up the send method once
+    voice.play(stream, after=player_stopped)
+
+    print(f"✓ Connected to channel: {channel.name}")
+    print(f"✓ Using device: {device.name}")
+    watcher = None
+    if followed is not None:
+        watcher = asyncio.create_task(_leave_with(client, voice, followed))
+    print("\nTransmitting audio - Press 'm' to mute/unmute\n")
+
+    try:
         show_level = sys.stdout.isatty()
         with _MuteKey(stream):
             while not finished.is_set():
@@ -200,7 +261,42 @@ async def stream_to_channel(
     finally:
         if watcher is not None:
             watcher.cancel()
-        await client.close()
+        if voice.is_connected():
+            await voice.disconnect()
+
+
+def _voice_channel_of(
+    client: discord.Client, user_id: int
+) -> discord.VoiceChannel | discord.StageChannel | None:
+    """The voice channel `user_id` is in, among those the bot can see."""
+    for guild in client.guilds:
+        for channel in [*guild.voice_channels, *guild.stage_channels]:
+            if user_id in channel.voice_states:
+                return channel
+    return None
+
+
+async def _next_channel_change(client: discord.Client, user_id: int) -> None:
+    """Wait until `user_id` joins, leaves or moves between voice channels."""
+
+    def channel_changed(member, before, after) -> bool:
+        before_id = before.channel.id if before.channel else None
+        after_id = after.channel.id if after.channel else None
+        return member.id == user_id and before_id != after_id
+
+    await client.wait_for("voice_state_update", check=channel_changed)
+
+
+async def _discord_in_call_here() -> bool:
+    """Whether the Discord app on this computer starts using audio within a
+    few seconds; it can lag slightly behind the voice state update."""
+    deadline = time.monotonic() + JOIN_CHECK_SECONDS
+    while True:
+        if presence.discord_audio_active():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.25)
 
 
 def _count_packets(voice: discord.VoiceClient) -> None:

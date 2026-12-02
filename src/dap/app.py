@@ -9,7 +9,7 @@ import termios
 
 import discord
 
-from . import audio, config, voice
+from . import audio, config, presence, voice
 
 log = logging.getLogger("dap")
 
@@ -46,6 +46,13 @@ def build_parser() -> argparse.ArgumentParser:
         "-c", "--channel", help="Voice channel index, name, or Discord channel ID (from -C)"
     )
     connect.add_argument("-d", "--device", help="Audio input device index or name (from -D)")
+    connect.add_argument(
+        "-a",
+        "--auto",
+        action="store_true",
+        help="Instead of -c, wait for the followed user (see -f) to join a voice channel"
+        " from this computer, join them, and repeat (macOS 14 or later)",
+    )
 
     query = parser.add_argument_group("Discovery")
     query.add_argument(
@@ -127,25 +134,35 @@ async def run_async(args: argparse.Namespace) -> int:
         print_devices()
         return 0
 
-    if not args.channels and (args.channel is None or args.device is None):
-        print("Error: Both -c (channel) and -d (device) are required to connect")
+    if args.auto:
+        if args.channel is not None:
+            print("Error: -a joins whichever channel you join, so it doesn't take -c")
+            return 1
+        if not presence.is_supported():
+            print("Error: -a needs macOS 14 or later")
+            return 1
+    if not args.channels and args.device is None:
+        print("Error: -d (device) is required to connect")
+        print("Run with -h for help")
+        return 1
+    if not args.channels and not args.auto and args.channel is None:
+        print("Error: -c (channel) is required to connect, or use -a")
         print("Run with -h for help")
         return 1
 
     device = channel = None
     if not args.channels:
-        # Check both before connecting to Discord.
+        # Check these before connecting to Discord.
         device = audio.find_device(args.device)
         if device is None:
             print(f"Error: Device '{args.device}' not found")
             print("Run with -D to see available devices")
             return 1
+    if not args.channels and not args.auto:
         channel = voice.resolve_channel(args.channel)
         if channel is None:
             if config.load_channels() is None:
-                print(
-                    "Error: Channel mapping not found. Please run with -C first to cache channels."
-                )
+                print("Error: No cached channel list. Run with -C first to cache channels.")
             else:
                 print(f"Error: Channel '{args.channel}' not found")
                 print("Run with -C to see available channels")
@@ -155,6 +172,9 @@ async def run_async(args: argparse.Namespace) -> int:
         follow = parse_follow(args.follow or config.load_settings().get("follow", "owner"))
     except ValueError as error:
         print(f"Error: {error}")
+        return 1
+    if args.auto and follow is None:
+        print("Error: -a needs someone to follow, so it can't be used with -f off")
         return 1
 
     token = config.load_token(args.token) or ask_for_token()
@@ -189,7 +209,11 @@ async def run_async(args: argparse.Namespace) -> int:
 
         print("Connecting...")
         print("(This may take a few seconds)\n")
-        streamer = asyncio.create_task(voice.stream_to_channel(client, channel[0], device, follow))
+        if args.auto:
+            session = voice.auto_stream(client, device, follow)
+        else:
+            session = voice.stream_to_channel(client, channel[0], device, follow)
+        streamer = asyncio.create_task(session)
         try:
             await client.start(token)
         except Exception:

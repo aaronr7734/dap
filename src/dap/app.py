@@ -166,6 +166,22 @@ async def run_async(args: argparse.Namespace) -> int:
     intents.voice_states = True
     client = discord.Client(intents=intents)
 
+    # The first Ctrl-C closes the Discord connection, which ends everything
+    # in order: discord.py can absorb the task cancellation asyncio would use
+    # instead. A second Ctrl-C goes back to the default and stops at once.
+    loop = asyncio.get_running_loop()
+    interrupted = False
+    closing: asyncio.Task | None = None  # kept so the task isn't garbage collected
+
+    def on_interrupt() -> None:
+        nonlocal interrupted, closing
+        interrupted = True
+        loop.remove_signal_handler(signal.SIGINT)
+        print("\nDisconnecting...")
+        closing = loop.create_task(client.close())
+
+    loop.add_signal_handler(signal.SIGINT, on_interrupt)
+
     try:
         if args.channels:
             await voice.list_channels(client, token)
@@ -176,6 +192,11 @@ async def run_async(args: argparse.Namespace) -> int:
         streamer = asyncio.create_task(voice.stream_to_channel(client, channel[0], device, follow))
         try:
             await client.start(token)
+        except Exception:
+            streamer.cancel()
+            if interrupted:  # Ctrl-C during login closes the connection under it
+                return 130
+            raise
         except BaseException:
             streamer.cancel()
             raise
@@ -184,8 +205,11 @@ async def run_async(args: argparse.Namespace) -> int:
         # If something else closed the client first, the streamer is still
         # waiting for Discord; give it a moment, then give up on it.
         try:
-            return await asyncio.wait_for(streamer, timeout=5)
+            status = await asyncio.wait_for(streamer, timeout=1 if interrupted else 5)
+            return 130 if interrupted else status
         except TimeoutError:
+            if interrupted:
+                return 130
             print("Error: The connection to Discord closed before streaming started")
             return 1
         except Exception as error:
@@ -196,6 +220,8 @@ async def run_async(args: argparse.Namespace) -> int:
         print("Login Failed: Please check if the token is correct")
         return 1
     finally:
+        if not interrupted:
+            loop.remove_signal_handler(signal.SIGINT)
         if not client.is_closed():
             await client.close()
 
@@ -223,7 +249,7 @@ def run() -> None:
     try:
         sys.exit(asyncio.run(run_async(args)))
     except KeyboardInterrupt:
-        print("\nDisconnected.")
+        print("\nStopped.")
     except audio.DeviceNotFoundError as error:
         print(error)
         sys.exit(1)

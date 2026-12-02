@@ -9,6 +9,7 @@ import select
 import sys
 import termios
 import threading
+import time
 import tty
 
 import discord
@@ -178,6 +179,8 @@ async def stream_to_channel(
         # The player stops only when the session really ends; while
         # discord.py reconnects after a voice server drop it just waits.
         voice.play(stream, after=player_stopped)
+        if log.isEnabledFor(logging.DEBUG):
+            _count_packets(voice)
 
         print(f"✓ Connected to channel: {channel.name}")
         print(f"✓ Using device: {device.name}")
@@ -198,6 +201,31 @@ async def stream_to_channel(
         if watcher is not None:
             watcher.cancel()
         await client.close()
+
+
+def _count_packets(voice: discord.VoiceClient) -> None:
+    """Log, every ten seconds, how many voice packets went out and whether
+    they were end-to-end encrypted (Discord's DAVE protocol)."""
+    send = voice.send_audio_packet
+    sent = 0
+    last = time.monotonic()
+
+    def counting_send(data: bytes, *, encode: bool = True) -> None:
+        nonlocal sent, last
+        send(data, encode=encode)
+        sent += 1
+        if (now := time.monotonic()) - last >= 10:
+            connection = voice._connection
+            log.debug(
+                "sent %d voice packets in %.0f s; DAVE session %s, encrypting %s",
+                sent,
+                now - last,
+                "present" if connection.dave_session else "absent",
+                connection.can_encrypt,
+            )
+            sent, last = 0, now
+
+    voice.send_audio_packet = counting_send
 
 
 async def _resolve_user(client: discord.Client, follow: str | int | None) -> discord.User | None:

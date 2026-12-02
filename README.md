@@ -50,7 +50,7 @@ dap -d "chat m"
 
 Without `-c`, dap waits instead of joining a channel. When you (or whoever `-f` names) join a voice channel the bot can see, dap joins it too, and it leaves when you do. It keeps doing this until you press Ctrl-C.
 
-dap only joins while you're in the call from this computer. It tells by whether the Discord app here has its microphone open, which it does for a whole call, muted or not. If you join from your phone, dap stays out. If you move the call from your phone to this computer without leaving the channel, dap joins, and if you move it back, dap leaves after a few seconds.
+dap only joins while you're in the call from this computer. It tells by whether the Discord app here has its microphone open, which it does for a whole call, muted or not. If you join from your phone, dap stays out. If you move the call from your phone to this computer without leaving the channel, dap joins, and if you move it back, dap leaves about half a second later.
 
 Any call in the Discord app here counts, including a direct message call or the microphone test in Discord's voice settings. If someone disconnects the bot, it stays out until you change channel or move the call off this computer and back. Joining automatically needs macOS 14 or later; elsewhere, give a channel with `-c`.
 

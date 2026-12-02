@@ -143,3 +143,21 @@ def test_does_not_rejoin_after_a_kick_or_failure_until_the_user_moves(auto, outc
 
     run(scenario)
     assert events == ["joined Lounge", "joined Kitchen"]
+
+
+@pytest.mark.parametrize("outcome", [voice.SessionEnd.STOPPED, RuntimeError("device gone")])
+def test_rejoins_after_a_kick_when_the_call_leaves_and_comes_back(auto, outcome):
+    in_call, events, session = auto
+    session.outcome = outcome
+
+    async def scenario(client, lounge, kitchen):
+        in_call["here"] = True
+        client.move(None, lounge)
+        await asyncio.sleep(0.4)
+        in_call["here"] = False  # moved to the phone
+        await asyncio.sleep(0.4)
+        in_call["here"] = True  # and back to this computer, same channel
+        await asyncio.sleep(0.3)
+
+    run(scenario)
+    assert events == ["joined Lounge", "joined Lounge"]

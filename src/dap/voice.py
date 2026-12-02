@@ -12,6 +12,7 @@ import termios
 import threading
 import time
 import tty
+from collections.abc import Awaitable
 
 import discord
 
@@ -206,11 +207,14 @@ async def auto_stream(client: discord.Client, device: InputDevice, follow: str |
                 print(f"\ndap was disconnected from {channel.name}.")
             if end in (SessionEnd.FAILED, SessionEnd.STOPPED):
                 # Don't go straight back in, which would make dap impossible
-                # to kick and could loop on a persistent error; wait until
-                # they change channel.
-                print(f"It will rejoin when {user.name} next joins a channel.")
+                # to kick and could loop on a persistent error. Wait until
+                # they change channel or the call leaves this computer; the
+                # loop then rejoins when they're next in a call here.
+                print(
+                    f"It will rejoin the next time {user.name} joins a channel from this computer."
+                )
                 if _voice_channel_of(client, user.id) is not None:
-                    await _next_channel_change(client, user.id)
+                    await _call_here(False, CALL_ENDED_SECONDS, client, user.id)
             print(f"\n{waiting}")
     finally:
         await client.close()
@@ -306,7 +310,8 @@ async def _stream_session(
         log.debug("Timeout connecting to voice channel", exc_info=True)
         return SessionEnd.FAILED
 
-    watchers = {}
+    watchers = []
+    ended: list[SessionEnd] = []
     try:
         if auto and followed is not None and followed.id not in voice.channel.voice_states:
             print(f"\n{followed.name} left {channel.name} while dap was joining, leaving.")
@@ -332,10 +337,15 @@ async def _stream_session(
         print(f"✓ Connected to channel: {channel.name}")
         print(f"✓ Using device: {device.name}")
         if followed is not None:
-            task = asyncio.create_task(_leave_with(client, voice, followed))
-            watchers[task] = SessionEnd.USER_LEFT
+            due = _user_leaves(client, voice, followed)
+            watchers.append(
+                asyncio.create_task(_leave_when(voice, due, SessionEnd.USER_LEFT, ended))
+            )
         if auto:
-            watchers[asyncio.create_task(_leave_when_call_ends(voice))] = SessionEnd.CALL_MOVED
+            due = _call_ends()
+            watchers.append(
+                asyncio.create_task(_leave_when(voice, due, SessionEnd.CALL_MOVED, ended))
+            )
         print("\nTransmitting audio - Press 'm' to mute/unmute\n")
 
         show_level = sys.stdout.isatty()
@@ -346,10 +356,7 @@ async def _stream_session(
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(finished.wait(), LEVEL_INTERVAL)
         print()
-        return next(
-            (end for task, end in watchers.items() if task.done() and not task.cancelled()),
-            SessionEnd.STOPPED,
-        )
+        return ended[0] if ended else SessionEnd.STOPPED
     finally:
         for watcher in watchers:
             watcher.cancel()
@@ -357,11 +364,25 @@ async def _stream_session(
             await voice.disconnect()
 
 
-async def _leave_when_call_ends(voice: discord.VoiceClient) -> None:
-    """Disconnect once the Discord app here has left its call."""
+async def _leave_when(
+    voice: discord.VoiceClient,
+    due: Awaitable[None],
+    reason: SessionEnd,
+    ended: list[SessionEnd],
+) -> None:
+    """Once `due` finishes, record `reason` in `ended` and disconnect.
+
+    The reason goes in first: disconnecting stops the player, which ends the
+    session, and the session must already know why it ended."""
+    await due
+    ended.append(reason)
+    await voice.disconnect()
+
+
+async def _call_ends() -> None:
+    """Return once the Discord app here has left its call."""
     await _call_here(False, CALL_ENDED_SECONDS)
     print("\nThe call moved off this computer, leaving.")
-    await voice.disconnect()
 
 
 def _voice_channel_of(
@@ -440,8 +461,10 @@ async def _resolve_user(client: discord.Client, follow: str | int | None) -> dis
         return None
 
 
-async def _leave_with(client: discord.Client, voice: discord.VoiceClient, user: discord.User):
-    """Disconnect once `user` has been in the bot's channel and leaves it."""
+async def _user_leaves(
+    client: discord.Client, voice: discord.VoiceClient, user: discord.User
+) -> None:
+    """Return once `user` has been in the bot's channel and leaves it."""
 
     def in_bot_channel(state: discord.VoiceState) -> bool:
         return (
@@ -464,7 +487,6 @@ async def _leave_with(client: discord.Client, voice: discord.VoiceClient, user: 
             present = True
         elif present and in_bot_channel(before):
             print(f"\n{user.name} left {before.channel.name}, leaving too.")
-            await voice.disconnect()
             return
 
 

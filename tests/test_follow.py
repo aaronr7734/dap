@@ -6,28 +6,25 @@ from fakes import FakeClient, channel, user
 from dap import voice
 
 
-async def run_leave_with(present_at_start, moves):
-    """Run _leave_with through `moves`; return whether the bot disconnected."""
+async def run_user_leaves(present_at_start, moves):
+    """Run _user_leaves through `moves`; return whether it said to leave."""
     lounge, kitchen = channel(10, "Lounge"), channel(20, "Kitchen")
     channels = {"lounge": lounge, "kitchen": kitchen, None: None}
     if present_at_start:
         lounge.voice_states[user().id] = object()
     client = FakeClient([lounge, kitchen])
-    left = asyncio.Event()
 
     class Voice:
         channel = lounge
 
-        async def disconnect(self):
-            left.set()
-
-    task = asyncio.create_task(voice._leave_with(client, Voice(), user()))
+    task = asyncio.create_task(voice._user_leaves(client, Voice(), user()))
     await asyncio.sleep(0)  # let it see who is in the channel before anyone moves
     for before, after, *who in moves:
         client.move(channels[before], channels[after], *who)
         await asyncio.sleep(0.01)
+    leaves = task.done()
     task.cancel()
-    return left.is_set()
+    return leaves
 
 
 @pytest.mark.parametrize(
@@ -40,5 +37,21 @@ async def run_leave_with(present_at_start, moves):
         (False, [(None, "lounge"), ("lounge", None)], True),  # joins late, then leaves
     ],
 )
-def test_leave_with(present, moves, leaves):
-    assert asyncio.run(run_leave_with(present, moves)) == leaves
+def test_user_leaves(present, moves, leaves):
+    assert asyncio.run(run_user_leaves(present, moves)) == leaves
+
+
+def test_leave_when_records_the_reason_before_disconnecting():
+    # Disconnecting ends the session at once, so the reason must already be there.
+    ended = []
+    seen_at_disconnect = []
+
+    class Voice:
+        async def disconnect(self):
+            seen_at_disconnect.extend(ended)
+
+    async def due():
+        pass
+
+    asyncio.run(voice._leave_when(Voice(), due(), voice.SessionEnd.CALL_MOVED, ended))
+    assert seen_at_disconnect == [voice.SessionEnd.CALL_MOVED]

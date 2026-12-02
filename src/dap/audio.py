@@ -9,6 +9,7 @@ from pprint import pformat
 import discord
 import sounddevice as sd
 
+from . import realtime
 from .names import find_by_name
 
 SAMPLE_RATE = 48000
@@ -149,6 +150,7 @@ class PCMStream(discord.AudioSource):
         super().__init__()
         self.muted = False
         self.level = 0.0  # RMS of the latest read, 0 to 1; shown by the caller
+        self._realtime_requested = False
 
         self._channels = min(device.channels, 2)
         self.queue = AudioQueue(self._channels * SAMPLE_BYTES)
@@ -164,6 +166,10 @@ class PCMStream(discord.AudioSource):
         self._stream.start()
 
     def read(self) -> bytes:
+        # discord.py calls this from the thread that sends to Discord.
+        if not self._realtime_requested:
+            self._realtime_requested = True
+            realtime.make_current_thread_realtime(period_ms=20, computation_ms=5)
         if self.muted:
             self.level = 0.0
             return bytes(FRAMES_PER_READ * 2 * SAMPLE_BYTES)

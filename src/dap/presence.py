@@ -1,8 +1,9 @@
 """Whether the Discord app on this computer is in a voice call.
 
 Used by `dap --auto` to tell a voice channel joined from this computer apart
-from one joined from a phone: Discord only uses audio while it is in a call,
-and it keeps doing so while muted.
+from one joined from a phone: Discord only opens the microphone while it is
+in a call, and keeps it open while muted. (Its audio output also runs for
+notification sounds, so output alone doesn't mean a call.)
 
 macOS 14 and later only, through Core Audio's per-process audio state. Other
 platforms could report the same thing through their own audio APIs.
@@ -23,11 +24,11 @@ def is_supported() -> bool:
     return major >= 14
 
 
-def discord_audio_active() -> bool:
-    """True if any Discord process is using audio input or output."""
+def discord_in_call() -> bool:
+    """True if any Discord process is using audio input."""
     return any(
-        bundle.startswith(DISCORD_BUNDLE_PREFIX) and (running_input or running_output)
-        for bundle, running_input, running_output in _audio_processes()
+        bundle.startswith(DISCORD_BUNDLE_PREFIX) and running_input
+        for bundle, running_input, _ in _audio_processes()
     )
 
 

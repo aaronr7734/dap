@@ -32,9 +32,14 @@ LEVEL_INTERVAL = 0.2  # seconds between level meter updates
 # `--follow owner`: the account that owns the bot in the Developer Portal.
 FOLLOW_OWNER = "owner"
 
-# How long after the followed user joins a channel `--auto` waits for the
-# Discord app on this computer to start using audio.
-JOIN_CHECK_SECONDS = 5
+# `--auto` timing. Discord here must be in a call this long before dap joins,
+# and out of one this long before dap decides the call moved to another
+# device, so brief changes don't make it come and go.
+CALL_STARTED_SECONDS = 1.0
+CALL_ENDED_SECONDS = 5.0
+PRESENCE_POLL_SECONDS = 0.5
+# How long after the user joins before dap reports they're on another device.
+FIRST_LOOK_SECONDS = 3.0
 
 log = logging.getLogger(__name__)
 
@@ -150,11 +155,13 @@ async def stream_to_channel(
 
 
 async def auto_stream(client: discord.Client, device: InputDevice, follow: str | int) -> int:
-    """Wait for the followed user to join a voice channel from this computer,
-    stream into that channel until they leave it, and repeat.
+    """Stream into the followed user's voice channel whenever they're in it
+    from this computer, and repeat until stopped.
 
-    A join counts as being from this computer when the Discord app here is
-    using audio at the time (see `presence`); joins from a phone are ignored.
+    "From this computer" means the Discord app here is in a call (see
+    `presence`). dap joins when the user is in a channel and that becomes
+    true, whether they just joined or moved the call over from their phone,
+    and leaves when they leave the channel or the call here ends.
     Closes the client when done.
     """
     try:
@@ -166,26 +173,71 @@ async def auto_stream(client: discord.Client, device: InputDevice, follow: str |
 
         waiting = f"✓ Waiting for {user.name} to join a voice channel from this computer"
         print(waiting)
+        noted_elsewhere = None  # channel we last said they're in from another device
         while True:
             channel = _voice_channel_of(client, user.id)
             if channel is None:
+                noted_elsewhere = None
                 await _next_channel_change(client, user.id)
                 continue
 
-            if await _discord_in_call_here():
-                print(f"\n{user.name} joined {channel.name} from this computer")
-                await _stream_session(client, channel, device, user)
-                print(f"\n{waiting}")
-                # They left that channel; if they moved to another one, the
-                # loop joins them there. If the session failed instead, wait
-                # for their next move rather than retrying straight away.
-                if _voice_channel_of(client, user.id) == channel:
-                    await _next_channel_change(client, user.id)
-            else:
-                print(f"\n{user.name} joined {channel.name} from another device; not joining")
+            here = await _call_here(
+                True, CALL_STARTED_SECONDS, client, user.id, timeout=FIRST_LOOK_SECONDS
+            )
+            if here is None:  # not yet; say so once, then keep watching
+                if noted_elsewhere != channel:
+                    print(f"\n{user.name} is in {channel.name} from another device; not joining")
+                    noted_elsewhere = channel
+                here = await _call_here(True, CALL_STARTED_SECONDS, client, user.id)
+            if not here:  # they changed channel; look again
+                continue
+
+            noted_elsewhere = None
+            print(f"\n{user.name} is in {channel.name} from this computer")
+            status = await _stream_session(client, channel, device, user, leave_when_call_ends=True)
+            print(f"\n{waiting}")
+            if status != 0 and _voice_channel_of(client, user.id) == channel:
+                # Joining failed; don't retry until they move.
                 await _next_channel_change(client, user.id)
     finally:
         await client.close()
+
+
+async def _call_here(
+    expected: bool,
+    hold: float,
+    client: discord.Client | None = None,
+    user_id: int | None = None,
+    timeout: float | None = None,
+) -> bool | None:
+    """Wait until `presence.discord_in_call()` has been `expected` for `hold`
+    seconds and return True. With `user_id`, return False instead as soon as
+    that user changes voice channel, so the caller can look again. With
+    `timeout`, return None if neither has happened by then."""
+    channel_changed = None
+    if user_id is not None:
+        channel_changed = asyncio.ensure_future(_next_channel_change(client, user_id))
+    deadline = None if timeout is None else time.monotonic() + timeout
+    try:
+        since = None
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            if presence.discord_in_call() == expected:
+                since = since or time.monotonic()
+                if time.monotonic() - since >= hold:
+                    return True
+            else:
+                since = None
+            if channel_changed is None:
+                await asyncio.sleep(PRESENCE_POLL_SECONDS)
+            else:
+                done, _ = await asyncio.wait({channel_changed}, timeout=PRESENCE_POLL_SECONDS)
+                if done:
+                    return False
+    finally:
+        if channel_changed is not None:
+            channel_changed.cancel()
 
 
 async def _prepare(client: discord.Client) -> bool:
@@ -206,8 +258,13 @@ async def _stream_session(
     channel: discord.VoiceChannel | discord.StageChannel,
     device: InputDevice,
     followed: discord.User | None,
+    leave_when_call_ends: bool = False,
 ) -> int:
-    """Join `channel` and stream until the session ends. Returns an exit status."""
+    """Join `channel` and stream until the session ends. Returns an exit status.
+
+    With `leave_when_call_ends`, also leave once the Discord app on this
+    computer has been out of a call for a while (the call moved elsewhere).
+    """
     for existing in client.voice_clients:
         if existing.guild.id == channel.guild.id:
             await existing.disconnect(force=True)
@@ -243,9 +300,11 @@ async def _stream_session(
 
     print(f"✓ Connected to channel: {channel.name}")
     print(f"✓ Using device: {device.name}")
-    watcher = None
+    watchers = []
     if followed is not None:
-        watcher = asyncio.create_task(_leave_with(client, voice, followed))
+        watchers.append(asyncio.create_task(_leave_with(client, voice, followed)))
+    if leave_when_call_ends:
+        watchers.append(asyncio.create_task(_leave_when_call_ends(voice)))
     print("\nTransmitting audio - Press 'm' to mute/unmute\n")
 
     try:
@@ -259,10 +318,17 @@ async def _stream_session(
         print()
         return 0
     finally:
-        if watcher is not None:
+        for watcher in watchers:
             watcher.cancel()
         if voice.is_connected():
             await voice.disconnect()
+
+
+async def _leave_when_call_ends(voice: discord.VoiceClient) -> None:
+    """Disconnect once the Discord app here has left its call."""
+    await _call_here(False, CALL_ENDED_SECONDS)
+    print("\nThe call moved off this computer, leaving.")
+    await voice.disconnect()
 
 
 def _voice_channel_of(
@@ -285,18 +351,6 @@ async def _next_channel_change(client: discord.Client, user_id: int) -> None:
         return member.id == user_id and before_id != after_id
 
     await client.wait_for("voice_state_update", check=channel_changed)
-
-
-async def _discord_in_call_here() -> bool:
-    """Whether the Discord app on this computer starts using audio within a
-    few seconds; it can lag slightly behind the voice state update."""
-    deadline = time.monotonic() + JOIN_CHECK_SECONDS
-    while True:
-        if presence.discord_audio_active():
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        await asyncio.sleep(0.25)
 
 
 def _count_packets(voice: discord.VoiceClient) -> None:

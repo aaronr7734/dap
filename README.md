@@ -37,7 +37,7 @@ dap -a -d "chat m"
 
 With `-a`, dap doesn't join a channel straight away. It waits for you (or whoever `-f` names) to join a voice channel the bot can see, joins the same channel, and leaves again when you do. It keeps doing this until you stop it with Ctrl-C.
 
-It only joins when you joined from this computer. dap tells the two apart by checking whether the Discord app on this computer is using audio at that moment, which it does in a call even while you're muted. When you join from your phone, the Discord app here stays idle and dap stays out. This check needs macOS 14 or later.
+It only streams while you're in the call from this computer. dap checks whether the Discord app here has the microphone open, which it does throughout a call, even while you're muted. Join from your phone and dap stays out. Move the call from your phone to this computer without leaving the channel and dap joins; move it back to your phone and dap leaves after a few seconds. This check needs macOS 14 or later.
 
 ### Leaving with you
 

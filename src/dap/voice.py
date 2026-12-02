@@ -140,7 +140,7 @@ async def stream_to_channel(
             print("Error: Could not find channel")
             print("The bot may not have access to this channel, or the ID is incorrect.")
             return 1
-        if not isinstance(channel, discord.abc.Connectable):
+        if not isinstance(channel, discord.VoiceChannel | discord.StageChannel):
             print(f"Error: '{channel}' is not a voice channel")
             return 1
 

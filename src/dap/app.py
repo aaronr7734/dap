@@ -176,14 +176,16 @@ async def run_async(args: argparse.Namespace) -> int:
         streamer = asyncio.create_task(voice.stream_to_channel(client, channel[0], device, follow))
         try:
             await client.start(token)
-        finally:
-            if not streamer.done():
-                streamer.cancel()
+        except BaseException:
+            streamer.cancel()
+            raise
+        # client.start() returns once the client is closed. Usually the
+        # streamer closed it and is just finishing up, so wait for its result.
+        # If something else closed the client first, the streamer is still
+        # waiting for Discord; give it a moment, then give up on it.
         try:
-            return await streamer
-        except asyncio.CancelledError:
-            if asyncio.current_task().cancelling():
-                raise  # Ctrl-C
+            return await asyncio.wait_for(streamer, timeout=5)
+        except TimeoutError:
             print("Error: The connection to Discord closed before streaming started")
             return 1
         except Exception as error:

@@ -4,5 +4,4 @@ dist/
 *.egg-info/
 .DS_Store
 discord.log
-token.txt
 .claude/

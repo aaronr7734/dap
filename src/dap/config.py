@@ -10,19 +10,15 @@ TOKEN_FILE = CONFIG_DIR / "token"
 CHANNELS_FILE = CONFIG_DIR / "channels.json"
 SETTINGS_FILE = CONFIG_DIR / "config.toml"
 
-# Discord Audio Pipe, which dap grew out of, read its token from here.
-LEGACY_TOKEN_FILE = Path("token.txt")
-
 
 def load_token(cli_token: str | None) -> str | None:
-    """Return the token from the command line, DAP_TOKEN, or a token file."""
+    """Return the token from the command line, DAP_TOKEN, or the token file."""
     if cli_token:
         return cli_token
     if env_token := os.getenv("DAP_TOKEN"):
         return env_token
-    for path in (TOKEN_FILE, LEGACY_TOKEN_FILE):
-        if path.exists():
-            return path.read_text().strip()
+    if TOKEN_FILE.exists():
+        return TOKEN_FILE.read_text().strip()
     return None
 
 

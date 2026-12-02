@@ -1,0 +1,29 @@
+[project]
+name = "dap"
+version = "2.0.0"
+description = "Stream an audio input device into a Discord voice channel"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Aaron Ramirez" }]
+requires-python = ">=3.12"
+dependencies = [
+    "discord.py[voice]>=2.7.1",
+    "sounddevice>=0.5.6",
+]
+
+[project.scripts]
+dap = "dap.app:run"
+
+[dependency-groups]
+dev = ["ruff>=0.17.6"]
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]

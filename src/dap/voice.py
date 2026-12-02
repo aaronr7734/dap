@@ -1,0 +1,217 @@
+"""Discord side: listing voice channels and streaming into one."""
+
+import asyncio
+import contextlib
+import ctypes.util
+import logging
+import os
+import select
+import sys
+import termios
+import threading
+import tty
+
+import discord
+
+from . import config
+from .audio import InputDevice, PCMStream, format_level
+from .names import find_by_name
+
+# Channel arguments below this are indices into the cached list from
+# `dap -C`; anything larger is a Discord channel ID.
+CHANNEL_ID_MIN = 1000
+
+OPUS_LOCATIONS = [
+    "/opt/homebrew/lib/libopus.dylib",  # Homebrew on Apple Silicon
+    "/usr/local/lib/libopus.dylib",  # Homebrew on Intel
+]
+
+LEVEL_INTERVAL = 0.2  # seconds between level meter updates
+
+log = logging.getLogger(__name__)
+
+
+def load_opus() -> bool:
+    """Load libopus, which discord.py needs for voice."""
+    if discord.opus.is_loaded():
+        return True
+    for path in [ctypes.util.find_library("opus"), *OPUS_LOCATIONS]:
+        if not path:
+            continue
+        try:
+            discord.opus.load_opus(path)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def resolve_channel(spec: str) -> tuple[int, str | None] | None:
+    """Turn a channel argument into (channel ID, name).
+
+    `spec` is an index or name from the cached list, or a Discord channel ID.
+    Returns None if it can't be found, including when an index or name is
+    given and there is no cached list yet.
+    """
+    if spec.isdigit() and int(spec) >= CHANNEL_ID_MIN:
+        return int(spec), None
+
+    channels = config.load_channels()
+    if channels is None:
+        return None
+    if spec.isdigit():
+        info = channels.get(spec)
+    else:
+        info = find_by_name(spec, channels.values(), lambda c: c["name"])
+    return (info["id"], info["name"]) if info else None
+
+
+def partial_name_example(name: str) -> str:
+    """A shortened form of a name, to show that partial names work."""
+    words = name.split()
+    if len(words) > 1:
+        return words[0]
+    return name[: max(2, len(name) // 2)]
+
+
+async def list_channels(client: discord.Client, token: str) -> None:
+    """Print every voice channel the bot can see and cache the list."""
+    await client.login(token)
+    try:
+        channels: dict[str, dict] = {}
+        async for guild in client.fetch_guilds(limit=150):
+            print(f"\n{guild.name}")
+            # Raw channel data rather than guild.fetch_channels(), which
+            # fails on channel types newer than the installed discord.py.
+            voice_channels = [
+                c
+                for c in await client.http.get_all_guild_channels(guild.id)
+                if c["type"] == discord.ChannelType.voice.value
+            ]
+            if not voice_channels:
+                print("  No voice channels found")
+                continue
+            print("  Voice Channels:")
+            for channel in voice_channels:
+                index = str(len(channels) + 1)
+                channels[index] = {"id": int(channel["id"]), "name": channel["name"]}
+                print(f"    [{index}] {channel['name']}")
+    finally:
+        await client.close()
+
+    config.save_channels(channels)
+    print("\n✓ Channels cached (run -C again if your bot joins new servers)")
+
+    if channels:
+        index, first = next(iter(channels.items()))
+        print(f'\nHint: Use -c {index} or -c "{first["name"]}"')
+        print(f'      (Partial names work too, e.g., -c "{partial_name_example(first["name"])}")')
+
+
+async def stream_to_channel(client: discord.Client, channel_id: int, device: InputDevice) -> int:
+    """Join the voice channel and stream the device until the session ends.
+
+    Returns an exit status. Closes the client when done, which ends
+    `client.start()`; errors not handled here propagate to the caller.
+    """
+    try:
+        await client.wait_until_ready()
+
+        if not load_opus():
+            print("Error: Failed to load Opus library")
+            print("Voice functionality requires libopus to be installed")
+            print("On macOS: brew install opus")
+            return 1
+
+        # Give the gateway a moment to fully sync
+        await asyncio.sleep(1)
+
+        channel = client.get_channel(channel_id)
+        if channel is None:
+            print("Error: Could not find channel")
+            print("The bot may not have access to this channel, or the ID is incorrect.")
+            return 1
+        if not isinstance(channel, discord.abc.Connectable):
+            print(f"Error: '{channel}' is not a voice channel")
+            return 1
+
+        for existing in client.voice_clients:
+            if existing.guild.id == channel.guild.id:
+                await existing.disconnect(force=True)
+                await asyncio.sleep(0.5)
+
+        try:
+            voice = await channel.connect(timeout=30.0, reconnect=True)
+        except TimeoutError:
+            print("Error: Timed out connecting to voice channel.")
+            print("Possible causes:")
+            print("  - Bot lacks permission to join the voice channel")
+            print("  - Voice region is unavailable")
+            print("  - Network connectivity issues")
+            log.debug("Timeout connecting to voice channel", exc_info=True)
+            return 1
+
+        # Open the device only once there is somewhere to send it; the player
+        # closes it again when it stops.
+        stream = PCMStream(device)
+        loop = asyncio.get_running_loop()
+        finished = asyncio.Event()
+
+        def player_stopped(error: Exception | None) -> None:
+            if error:
+                log.error("Audio player stopped", exc_info=error)
+            loop.call_soon_threadsafe(finished.set)
+
+        # The player stops only when the session really ends; while
+        # discord.py reconnects after a voice server drop it just waits.
+        voice.play(stream, after=player_stopped)
+
+        print(f"✓ Connected to channel: {channel.name}")
+        print(f"✓ Using device: {device.name}")
+        print("\nTransmitting audio - Press 'm' to mute/unmute\n")
+
+        show_level = sys.stdout.isatty()
+        with _MuteKey(stream):
+            while not finished.is_set():
+                if show_level:
+                    print(f"\r{format_level(stream.level, stream.muted)}", end="", flush=True)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(finished.wait(), LEVEL_INTERVAL)
+        print()
+        return 0
+    finally:
+        await client.close()
+
+
+class _MuteKey:
+    """While active, pressing 'm' in the terminal toggles the stream's mute."""
+
+    def __init__(self, stream: PCMStream):
+        self._stream = stream
+        self._saved = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._read_keys, daemon=True)
+
+    def __enter__(self):
+        if sys.stdin.isatty():
+            self._saved = termios.tcgetattr(sys.stdin)
+            tty.setcbreak(sys.stdin.fileno())
+            self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self._saved is None:
+            return
+        self._stop.set()
+        self._thread.join()
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self._saved)
+
+    def _read_keys(self):
+        # Polls with select and reads the descriptor directly, so the thread
+        # notices the stop request and never holds the stdin buffer lock.
+        fd = sys.stdin.fileno()
+        while not self._stop.is_set():
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if ready and os.read(fd, 1) == b"m":
+                status = "MUTED" if self._stream.toggle_mute() else "UNMUTED"
+                print(f"\n{status}", flush=True)

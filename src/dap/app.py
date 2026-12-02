@@ -1,0 +1,194 @@
+"""The dap command line."""
+
+import argparse
+import asyncio
+import logging
+import sys
+
+import discord
+
+from . import audio, config, voice
+
+log = logging.getLogger("dap")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="dap",
+        description="Stream an audio input device into a Discord voice channel",
+        epilog="Examples:\n"
+        "  Query devices:         %(prog)s -D\n"
+        "  Query channels:        %(prog)s -C\n"
+        "  Connect and stream:    %(prog)s -c 1 -d 1\n",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "-t",
+        "--token",
+        help="Discord bot token (or set DAP_TOKEN, or save it in ~/.config/dap/token)",
+    )
+    parser.add_argument(
+        "-v", "--verbose", action="store_true", help="Enable verbose logging to discord.log"
+    )
+
+    connect = parser.add_argument_group("Connection")
+    connect.add_argument(
+        "-c", "--channel", help="Voice channel index, name, or Discord channel ID (from -C)"
+    )
+    connect.add_argument("-d", "--device", help="Audio input device index or name (from -D)")
+
+    query = parser.add_argument_group("Discovery")
+    query.add_argument(
+        "-D",
+        "--devices",
+        action="store_true",
+        help="List all compatible audio input devices with indices",
+    )
+    query.add_argument(
+        "-C",
+        "--channels",
+        action="store_true",
+        help="List all voice channels with indices (requires bot token)",
+    )
+    return parser
+
+
+def print_devices() -> None:
+    devices = audio.list_input_devices()
+    stereo = [d for d in devices if d.is_stereo]
+    mono = [d for d in devices if not d.is_stereo]
+
+    if stereo:
+        print("Stereo Audio Input Devices:\n")
+        for device in stereo:
+            print(f"  [{device.display_index}] {device.name}")
+
+    if mono:
+        if stereo:
+            print("\n" + "─" * 60)
+            print("For the sake of completeness, mono devices are supported too...")
+            print(
+                "Though why you'd use this when Discord already streams mono natively is beyond me."
+            )
+            print("─" * 60 + "\n")
+        print("Mono Audio Input Devices:\n")
+        for device in mono:
+            print(f"  [{device.display_index}] {device.name}")
+
+    first = devices[0]
+    print(f'\nHint: Use -d {first.display_index} or -d "{first.name}"')
+    print(f'      (Partial names work too, e.g., -d "{voice.partial_name_example(first.name)}")')
+
+
+def ask_for_token() -> str | None:
+    print("No Discord bot token found.")
+    print("\nWant to paste your token now? We'll securely store it at ~/.config/dap/token")
+    print("(You can also use a DAP_TOKEN environment variable or the -t flag)")
+    try:
+        if input("\nPaste your token now? (y/n): ").strip().lower() != "y":
+            print("Exiting. Run again with a token to continue.")
+            return None
+        token = input("Discord bot token: ").strip()
+    except (KeyboardInterrupt, EOFError):
+        print("\nExiting.")
+        return None
+    if not token:
+        print("No token entered. Exiting.")
+        return None
+    config.save_token(token)
+    print("✓ Token saved! You won't need to enter it again.\n")
+    return token
+
+
+async def run_async(args: argparse.Namespace) -> int:
+    if args.devices:
+        print_devices()
+        return 0
+
+    if not args.channels and (args.channel is None or args.device is None):
+        print("Error: Both -c (channel) and -d (device) are required to connect")
+        print("Run with -h for help")
+        return 1
+
+    device = channel = None
+    if not args.channels:
+        # Check both before connecting to Discord.
+        device = audio.find_device(args.device)
+        if device is None:
+            print(f"Error: Device '{args.device}' not found")
+            print("Run with -D to see available devices")
+            return 1
+        channel = voice.resolve_channel(args.channel)
+        if channel is None:
+            if config.load_channels() is None:
+                print(
+                    "Error: Channel mapping not found. Please run with -C first to cache channels."
+                )
+            else:
+                print(f"Error: Channel '{args.channel}' not found")
+                print("Run with -C to see available channels")
+            return 1
+
+    token = config.load_token(args.token) or ask_for_token()
+    if token is None:
+        return 1
+
+    intents = discord.Intents.default()
+    intents.guilds = True
+    intents.voice_states = True
+    client = discord.Client(intents=intents)
+
+    try:
+        if args.channels:
+            await voice.list_channels(client, token)
+            return 0
+
+        print("Connecting...")
+        print("(This may take a few seconds)\n")
+        streamer = asyncio.create_task(voice.stream_to_channel(client, channel[0], device))
+        try:
+            await client.start(token)
+        finally:
+            if not streamer.done():
+                streamer.cancel()
+        try:
+            return await streamer
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise  # Ctrl-C
+            print("Error: The connection to Discord closed before streaming started")
+            return 1
+        except Exception as error:
+            log.debug("Streaming failed", exc_info=True)
+            print(f"Error: {error}")
+            return 1
+    except discord.LoginFailure:
+        print("Login Failed: Please check if the token is correct")
+        return 1
+    finally:
+        if not client.is_closed():
+            await client.close()
+
+
+def setup_logging(verbose: bool) -> None:
+    if not verbose:
+        return
+    handler = logging.FileHandler(filename="discord.log", encoding="utf-8", mode="w")
+    handler.setFormatter(logging.Formatter("%(asctime)s:%(levelname)s:%(name)s: %(message)s"))
+    for name in ("discord", "dap"):
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.DEBUG)
+        logger.addHandler(handler)
+
+
+def run() -> None:
+    """Entry point for the dap command."""
+    args = build_parser().parse_args()
+    setup_logging(args.verbose)
+    try:
+        sys.exit(asyncio.run(run_async(args)))
+    except KeyboardInterrupt:
+        print("\nDisconnected.")
+    except audio.DeviceNotFoundError as error:
+        print(error)
+        sys.exit(1)

@@ -354,26 +354,38 @@ async def _next_channel_change(client: discord.Client, user_id: int) -> None:
 
 
 def _count_packets(voice: discord.VoiceClient) -> None:
-    """Log, every ten seconds, how many voice packets went out and whether
-    they were end-to-end encrypted (Discord's DAVE protocol)."""
+    """Log, every ten seconds, how many voice packets went out, the longest
+    gap between two of them, and whether they were end-to-end encrypted
+    (Discord's DAVE protocol). Packets are due every 20 ms."""
     send = voice.send_audio_packet
-    sent = 0
-    last = time.monotonic()
+    sent = late = 0
+    longest = 0.0
+    last_report = last_send = time.monotonic()
 
     def counting_send(data: bytes, *, encode: bool = True) -> None:
-        nonlocal sent, last
+        nonlocal sent, late, longest, last_report, last_send
         send(data, encode=encode)
+        now = time.monotonic()
+        gap = now - last_send
+        last_send = now
         sent += 1
-        if (now := time.monotonic()) - last >= 10:
+        late += gap > 0.04
+        longest = max(longest, gap)
+        if now - last_report >= 10:
             connection = voice._connection
             log.debug(
-                "sent %d voice packets in %.0f s; DAVE session %s, encrypting %s",
+                "sent %d voice packets in %.0f s; longest gap %.0f ms, %d gaps over 40 ms;"
+                " DAVE session %s, encrypting %s",
                 sent,
-                now - last,
+                now - last_report,
+                longest * 1000,
+                late,
                 "present" if connection.dave_session else "absent",
                 connection.can_encrypt,
             )
-            sent, last = 0, now
+            sent = late = 0
+            longest = 0.0
+            last_report = now
 
     voice.send_audio_packet = counting_send
 

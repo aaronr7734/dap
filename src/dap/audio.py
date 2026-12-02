@@ -133,8 +133,11 @@ class PCMStream(discord.AudioSource):
         return self.muted
 
     def cleanup(self) -> None:
-        self._stream.stop()
-        self._stream.close()
+        # discord.py calls this when the player stops and again when the
+        # source is garbage collected; closing a closed stream makes
+        # PortAudio report an error.
+        if not self._stream.closed:
+            self._stream.close()
 
     def _on_audio(self, indata, frames, time_info, status) -> None:
         """PortAudio callback: queue the new audio for Discord."""

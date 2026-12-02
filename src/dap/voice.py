@@ -178,9 +178,9 @@ async def stream_to_channel(
 
         # The player stops only when the session really ends; while
         # discord.py reconnects after a voice server drop it just waits.
-        voice.play(stream, after=player_stopped)
         if log.isEnabledFor(logging.DEBUG):
-            _count_packets(voice)
+            _count_packets(voice)  # before play(): the player looks up the send method once
+        voice.play(stream, after=player_stopped)
 
         print(f"✓ Connected to channel: {channel.name}")
         print(f"✓ Using device: {device.name}")

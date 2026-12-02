@@ -36,9 +36,9 @@ FOLLOW_OWNER = "owner"
 # `--auto` timing. Discord here must be in a call this long before dap joins,
 # and out of one this long before dap decides the call moved to another
 # device, so brief changes don't make it come and go.
-CALL_STARTED_SECONDS = 1.0
-CALL_ENDED_SECONDS = 5.0
-PRESENCE_POLL_SECONDS = 0.5
+CALL_STARTED_SECONDS = 0.2
+CALL_ENDED_SECONDS = 0.5
+PRESENCE_POLL_SECONDS = 0.1
 # How long after the user joins before dap reports they're on another device.
 FIRST_LOOK_SECONDS = 3.0
 

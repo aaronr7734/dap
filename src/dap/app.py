@@ -282,7 +282,8 @@ def run() -> None:
     # Streaming puts the terminal in cbreak mode for the mute key. Whatever
     # way dap exits, put the terminal back as it was.
     saved_terminal = termios.tcgetattr(sys.stdin) if sys.stdin.isatty() else None
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(sig, lambda *_: sys.exit(1))
     status = 1
     try:
         status = asyncio.run(run_async(args))

@@ -1,4 +1,5 @@
 import os
+import signal
 import subprocess
 import sys
 
@@ -38,3 +39,24 @@ def test_launcher_runs_its_program_and_passes_on_the_exit_status(tmp_path, monke
     result = subprocess.run([launcher, "/bin/sh", "-c", "exit 7"])
     assert result.returncode == 7
     assert detach._ensure_launcher() == launcher  # reused, not rebuilt
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")
+def test_launcher_passes_on_signals(tmp_path, monkeypatch):
+    monkeypatch.setattr(detach, "SUPPORT_DIR", tmp_path)
+    monkeypatch.setattr(detach, "LAUNCHER", tmp_path / "dap")
+    launcher = detach._ensure_launcher()
+    if launcher is None:
+        pytest.skip("no C compiler")
+    child = (
+        "import signal, sys, time\n"
+        "signal.signal(signal.SIGHUP, lambda *_: sys.exit(42))\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(10)\n"
+    )
+    process = subprocess.Popen(
+        [launcher, sys.executable, "-c", child], stdout=subprocess.PIPE, text=True
+    )
+    assert process.stdout.readline().strip() == "ready"
+    process.send_signal(signal.SIGHUP)
+    assert process.wait(timeout=5) == 42

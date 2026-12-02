@@ -9,7 +9,7 @@ import termios
 
 import discord
 
-from . import audio, config, presence, voice
+from . import audio, config, detach, presence, voice
 
 log = logging.getLogger("dap")
 
@@ -271,19 +271,28 @@ def setup_logging(verbose: bool) -> None:
 def run() -> None:
     """Entry point for the dap command."""
     args = build_parser().parse_args()
+    streaming = not args.devices and not args.channels and (args.channel or args.auto)
+    if streaming and detach.should_detach():
+        status = detach.run_detached(sys.argv[1:])
+        if status is not None:
+            sys.exit(status)
+
     setup_logging(args.verbose)
 
     # Streaming puts the terminal in cbreak mode for the mute key. Whatever
     # way dap exits, put the terminal back as it was.
     saved_terminal = termios.tcgetattr(sys.stdin) if sys.stdin.isatty() else None
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    status = 1
     try:
-        sys.exit(asyncio.run(run_async(args)))
+        status = asyncio.run(run_async(args))
     except KeyboardInterrupt:
         print("\nStopped.")
+        status = 130
     except audio.DeviceNotFoundError as error:
         print(error)
-        sys.exit(1)
     finally:
         if saved_terminal is not None:
             termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved_terminal)
+        detach.record_exit_status(status)
+    sys.exit(status)

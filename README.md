@@ -6,7 +6,7 @@ It began as a fork of [Discord Audio Pipe](https://github.com/QiCuiHub/discord-a
 
 ## Setup
 
-You need [uv](https://docs.astral.sh/uv/), Python 3.12 or later, and libopus (`brew install opus`).
+You need [uv](https://docs.astral.sh/uv/), Python 3.12 or later, libopus (`brew install opus`), and Xcode's command-line tools (`xcode-select --install`).
 
 Install the `dap` command:
 
@@ -28,6 +28,8 @@ dap -c lounge -d "chat m"  # part of a name works too
 A channel can also be given as its Discord channel ID. `dap -C` saves the channel list in `~/.config/dap/channels.json`, so run it again when the bot joins a new server.
 
 While streaming, dap shows the input level. Press `m` to mute or unmute, and Ctrl-C to disconnect.
+
+While a full-screen game has focus, macOS slows down other apps and everything they started, which made dap's audio choppy. So when you start dap from a terminal, it has launchd run it outside the terminal and stays attached to show its output and pass on Ctrl-C. launchd starts it through a small launcher that dap builds the first time it runs, so the microphone permission prompt asks about "dap".
 
 ### Leaving when you leave
 

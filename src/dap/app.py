@@ -43,16 +43,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     connect = parser.add_argument_group("Connection")
     connect.add_argument(
-        "-c", "--channel", help="Voice channel index, name, or Discord channel ID (from -C)"
+        "-c",
+        "--channel",
+        help="Voice channel index, name, or Discord channel ID (from -C). Without it, dap"
+        " joins whichever channel the followed user (see -f) joins from this computer"
+        " (macOS 14 or later)",
     )
     connect.add_argument("-d", "--device", help="Audio input device index or name (from -D)")
-    connect.add_argument(
-        "-a",
-        "--auto",
-        action="store_true",
-        help="Instead of -c, wait for the followed user (see -f) to join a voice channel"
-        " from this computer, join them, and repeat (macOS 14 or later)",
-    )
 
     query = parser.add_argument_group("Discovery")
     query.add_argument(
@@ -134,21 +131,18 @@ async def run_async(args: argparse.Namespace) -> int:
         print_devices()
         return 0
 
-    if args.auto:
-        if args.channel is not None:
-            print("Error: -a joins whichever channel you join, so it doesn't take -c")
+    if args.channels:
+        args.auto = False
+    else:
+        if args.device is None:
+            print("Error: -d (device) is required to connect")
+            print("Run with -h for help")
             return 1
-        if not presence.is_supported():
-            print("Error: -a needs macOS 14 or later")
+        args.auto = args.channel is None
+        if args.auto and not presence.is_supported():
+            print("Error: -c (channel) is required here; joining your channel automatically")
+            print("needs macOS 14 or later")
             return 1
-    if not args.channels and args.device is None:
-        print("Error: -d (device) is required to connect")
-        print("Run with -h for help")
-        return 1
-    if not args.channels and not args.auto and args.channel is None:
-        print("Error: -c (channel) is required to connect, or use -a")
-        print("Run with -h for help")
-        return 1
 
     device = channel = None
     if not args.channels:
@@ -176,7 +170,8 @@ async def run_async(args: argparse.Namespace) -> int:
             print(f"Error: {error}")
             return 1
     if args.auto and follow is None:
-        print("Error: -a needs someone to follow, so it can't be used with -f off")
+        print("Error: without -c, dap joins the channel of the user it follows,")
+        print("so -f off needs a channel")
         return 1
 
     token = config.load_token(args.token) or ask_for_token()
@@ -271,7 +266,7 @@ def setup_logging(verbose: bool) -> None:
 def run() -> None:
     """Entry point for the dap command."""
     args = build_parser().parse_args()
-    streaming = not args.devices and not args.channels and (args.channel or args.auto)
+    streaming = not args.devices and not args.channels and args.device is not None
     if streaming and detach.should_detach():
         status = detach.run_detached(sys.argv[1:])
         if status is not None:

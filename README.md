@@ -23,6 +23,7 @@ dap -D                     # list input devices
 dap -C                     # list the voice channels the bot can see
 dap -c 1 -d 1              # stream device 1 into channel 1
 dap -c lounge -d "chat m"  # part of a name works too
+dap -d 1                   # join whichever channel you join (see below)
 ```
 
 A channel can also be given as its Discord channel ID. `dap -C` saves the channel list in `~/.config/dap/channels.json`, so run it again when the bot joins a new server.
@@ -44,14 +45,14 @@ follow = "off"  # or "owner", or a user ID such as "123456789012345678"
 ### Joining when you join
 
 ```sh
-dap -a -d "chat m"
+dap -d "chat m"
 ```
 
-With `-a`, dap waits instead of joining a channel. When you (or whoever `-f` names) join a voice channel the bot can see, dap joins it too, and it leaves when you do. It keeps doing this until you press Ctrl-C.
+Without `-c`, dap waits instead of joining a channel. When you (or whoever `-f` names) join a voice channel the bot can see, dap joins it too, and it leaves when you do. It keeps doing this until you press Ctrl-C.
 
 dap only joins while you're in the call from this computer. It tells by whether the Discord app here has its microphone open, which it does for a whole call, muted or not. If you join from your phone, dap stays out. If you move the call from your phone to this computer without leaving the channel, dap joins, and if you move it back, dap leaves after a few seconds.
 
-Any call in the Discord app here counts, including a direct message call or the microphone test in Discord's voice settings. If someone disconnects the bot, it stays out until you next change channel. `-a` needs macOS 14 or later.
+Any call in the Discord app here counts, including a direct message call or the microphone test in Discord's voice settings. If someone disconnects the bot, it stays out until you next change channel. Joining automatically needs macOS 14 or later; elsewhere, give a channel with `-c`.
 
 ## Development
 

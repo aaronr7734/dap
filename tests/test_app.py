@@ -28,16 +28,23 @@ def exit_status(argv, monkeypatch, config_dir):
 @pytest.mark.parametrize(
     ("argv", "message"),
     [
-        (["-a", "-c", "1", "-d", "1"], "doesn't take -c"),
-        (["-a"], "-d (device) is required"),
-        (["-d", "1"], "-c (channel) is required"),
-        (["-a", "-d", "1", "-f", "off"], "can't be used with -f off"),
+        ([], "-d (device) is required"),
+        (["-c", "1"], "-d (device) is required"),
+        (["-d", "1", "-f", "off"], "-f off needs a channel"),
         (["-c", "1", "-d", "1"], "No cached channel list"),
         (["-c", "1", "-d", "1", "-f", "bob"], "follow must be"),
     ],
 )
 def test_bad_arguments(argv, message, monkeypatch, config_dir, capsys):
-    if argv[-1] == "bob":
+    if argv and argv[-1] == "bob":
         config_dir.joinpath("channels.json").write_text('{"1": {"id": 1234, "name": "x"}}')
     assert exit_status(argv, monkeypatch, config_dir) == 1
     assert message in capsys.readouterr().out
+
+
+def test_channel_required_where_auto_join_is_unsupported(monkeypatch, config_dir, capsys):
+    monkeypatch.setattr(audio, "find_device", lambda spec: object())
+    monkeypatch.setattr(presence, "is_supported", lambda: False)
+    args = app.build_parser().parse_args(["-d", "1"])
+    assert asyncio.run(app.run_async(args)) == 1
+    assert "-c (channel) is required here" in capsys.readouterr().out

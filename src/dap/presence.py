@@ -10,8 +10,11 @@ platforms could report the same thing through their own audio APIs.
 """
 
 import ctypes
+import math
 import platform
 import sys
+import threading
+import time
 
 # Bundle ID prefix shared by Discord, Discord PTB and Discord Canary.
 DISCORD_BUNDLE_PREFIX = "com.hnc.Discord"
@@ -26,10 +29,7 @@ def is_supported() -> bool:
 
 def discord_in_call() -> bool:
     """True if any Discord process is using audio input."""
-    return any(
-        bundle.startswith(DISCORD_BUNDLE_PREFIX) and running_input
-        for bundle, running_input, _ in _audio_processes()
-    )
+    return any(_running_input(process) for process in _discord_processes())
 
 
 def _fourcc(code: str) -> int:
@@ -39,7 +39,6 @@ def _fourcc(code: str) -> int:
 _PROCESS_OBJECT_LIST = _fourcc("prs#")
 _PROCESS_BUNDLE_ID = _fourcc("pbid")
 _PROCESS_RUNNING_INPUT = _fourcc("piri")
-_PROCESS_RUNNING_OUTPUT = _fourcc("piro")
 _SCOPE_GLOBAL = _fourcc("glob")
 _SYSTEM_OBJECT = 1
 _UTF8 = 0x08000100
@@ -86,9 +85,9 @@ def _get(object_id: int, selector: int, value) -> bool:
     return status == 0
 
 
-def _audio_processes() -> list[tuple[str, bool, bool]]:
-    """(bundle ID, running input, running output) for each audio client."""
-    core_audio, core_foundation = _libraries()
+def _process_objects() -> list[int]:
+    """Core Audio's object for each of its client processes."""
+    core_audio, _ = _libraries()
     address = _Address(_PROCESS_OBJECT_LIST, _SCOPE_GLOBAL, 0)
     size = ctypes.c_uint32(0)
     if core_audio.AudioObjectGetPropertyDataSize(
@@ -100,18 +99,51 @@ def _audio_processes() -> list[tuple[str, bool, bool]]:
         _SYSTEM_OBJECT, ctypes.byref(address), 0, None, ctypes.byref(size), ids
     ):
         return []
+    return list(ids)
 
-    processes = []
-    for process in ids:
-        bundle_ref = ctypes.c_void_p()
-        bundle = ""
-        if _get(process, _PROCESS_BUNDLE_ID, bundle_ref) and bundle_ref.value:
-            buffer = ctypes.create_string_buffer(512)
-            if core_foundation.CFStringGetCString(bundle_ref, buffer, len(buffer), _UTF8):
-                bundle = buffer.value.decode()
-            core_foundation.CFRelease(bundle_ref)
-        running_input, running_output = ctypes.c_uint32(), ctypes.c_uint32()
-        _get(process, _PROCESS_RUNNING_INPUT, running_input)
-        _get(process, _PROCESS_RUNNING_OUTPUT, running_output)
-        processes.append((bundle, bool(running_input.value), bool(running_output.value)))
-    return processes
+
+def _bundle_id(process: int) -> str:
+    _, core_foundation = _libraries()
+    bundle_ref = ctypes.c_void_p()
+    bundle = ""
+    if _get(process, _PROCESS_BUNDLE_ID, bundle_ref) and bundle_ref.value:
+        buffer = ctypes.create_string_buffer(512)
+        if core_foundation.CFStringGetCString(bundle_ref, buffer, len(buffer), _UTF8):
+            bundle = buffer.value.decode()
+        core_foundation.CFRelease(bundle_ref)
+    return bundle
+
+
+def _running_input(process: int) -> bool:
+    running_input = ctypes.c_uint32()
+    return _get(process, _PROCESS_RUNNING_INPUT, running_input) and bool(running_input.value)
+
+
+# Asking a process whether it is running input makes coreaudiod do real work,
+# about a millisecond per process on a quiet Mac and more on one that sees many
+# AirPlay devices, so only Discord's processes are asked. Bundle IDs are kept
+# by process object, and an empty one is read again on the next poll in case
+# the process reports it later. Object IDs can be reused after coreaudiod
+# restarts, so every BUNDLE_REFRESH_SECONDS all of them are read again.
+BUNDLE_REFRESH_SECONDS = 5.0
+_bundles: dict[int, str] = {}
+_bundles_read_at = -math.inf
+_bundles_lock = threading.Lock()
+
+
+def _discord_processes() -> list[int]:
+    global _bundles, _bundles_read_at
+    with _bundles_lock:
+        now = time.monotonic()
+        known = _bundles
+        if now - _bundles_read_at >= BUNDLE_REFRESH_SECONDS:
+            known = {}
+            _bundles_read_at = now
+        _bundles = {
+            process: known.get(process) or _bundle_id(process) for process in _process_objects()
+        }
+        return [
+            process
+            for process, bundle in _bundles.items()
+            if bundle.startswith(DISCORD_BUNDLE_PREFIX)
+        ]
